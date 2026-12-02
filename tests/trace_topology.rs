@@ -78,3 +78,62 @@ fn preserves_langsmith_wrapper_spans_and_explicit_missing_parents() {
     assert_eq!(find("detached").parent_span_id.as_deref(), Some("missing"));
     assert!(find("root").parent_span_id.is_none());
 }
+
+#[test]
+fn repeated_invocation_ids_do_not_link_distinct_conversations() {
+    let trace = "a0000000000000000000000000000123";
+    let span = |id: &str, conversation: &str, attributes: Vec<(&str, Value)>| {
+        let mut fields =
+            vec![json!({"key":"gen_ai.conversation.id","value":{"stringValue":conversation}})];
+        fields.extend(
+            attributes
+                .into_iter()
+                .map(|(key, value)| json!({"key":key,"value":{"stringValue":value}})),
+        );
+        json!({"traceId":trace,"spanId":id,"attributes":fields})
+    };
+    let first = span("1000000000000010", "parent", vec![
+        ("gen_ai.operation.name", json!("chat")),
+        ("gen_ai.output.messages", json!(json!([{"role":"assistant","parts":[{"type":"tool_call","id":"reused","name":"search","arguments":{}}]}]).to_string())),
+    ]);
+    let execution = span(
+        "1000000000000011",
+        "delegate",
+        vec![
+            ("gen_ai.operation.name", json!("execute_tool")),
+            ("gen_ai.tool.call.id", json!("reused")),
+            ("gen_ai.tool.name", json!("search")),
+            ("gen_ai.tool.call.result", json!("different record")),
+        ],
+    );
+    let doc = json!({"resourceSpans":[{"scopeSpans":[{"spans":[first,execution]}]}]});
+    let runs = otlp::import(&doc).unwrap();
+    assert!(runs[0].conversation_id.is_none());
+    assert_eq!(runs[0].span_conversations.len(), 2);
+    assert!(a2context::inspect(&runs).unwrap().tool_links.is_empty());
+    let mut shared = doc.clone();
+    shared["resourceSpans"][0]["scopeSpans"][0]["spans"][1]["attributes"][0]["value"]
+        ["stringValue"] = json!("parent");
+    assert_eq!(
+        a2context::inspect(&otlp::import(&shared).unwrap())
+            .unwrap()
+            .tool_links
+            .len(),
+        1
+    );
+    for key in ["a2context.organization.id", "a2context.user.id"] {
+        let mut crossed = doc.clone();
+        for (i, node) in crossed["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            node["attributes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"key":key,"value":{"stringValue":i.to_string()}}));
+        }
+        assert!(otlp::import(&crossed).unwrap_err().contains("conflicting"));
+    }
+}

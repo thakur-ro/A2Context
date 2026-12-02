@@ -36,8 +36,9 @@ fn measures_a_new_proposal_from_a_zero_match_baseline_and_rotates_trials() {
     let (request, mut case) = setup();
     case.samples = 2;
     let mut order = Vec::new();
-    let report = shadow::execute(request, &case, |request| {
+    let report = shadow::execute_rounds(request, &case, |request, round| {
         let edit = condition(request);
+        assert_eq!(round, order.len() / 4);
         order.push(edit);
         Some(proposal(edit.0))
     })

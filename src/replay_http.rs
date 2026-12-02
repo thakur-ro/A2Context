@@ -104,7 +104,12 @@ fn call_evidence(run: &Run, call: &Call) -> [Run; 1] {
         source: run.source.clone(),
         organization_id: run.organization_id.clone(),
         user_id: run.user_id.clone(),
-        conversation_id: run.conversation_id.clone(),
+        conversation_id: run
+            .span_conversations
+            .get(&call.id)
+            .or(run.conversation_id.as_ref())
+            .cloned(),
+        span_conversations: Default::default(),
         calls: vec![call.clone()],
         spans: Vec::new(),
     }]

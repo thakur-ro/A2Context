@@ -1,4 +1,5 @@
 //! Test whether removing a selected JSON field changes the renderer's ordered input tokens.
+pub mod text;
 use crate::{preflight, replay};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,7 +16,7 @@ pub struct Rendered {
     pub tokens: Vec<Option<Vec<u32>>>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Fingerprint {
     count: usize,
@@ -195,11 +196,24 @@ pub(super) fn read(
     details: bool,
 ) -> Result<Option<Value>, String> {
     let Some(raw) = raw else { return Ok(None) };
-    let report: Report = match raw {
-        Value::String(text) => serde_json::from_str(&text),
-        value => serde_json::from_value(value),
+    let raw: Value = match raw {
+        Value::String(text) => {
+            serde_json::from_str(&text).map_err(|e| format!("Invalid renderer receipt: {e}"))?
+        }
+        v => v,
+    };
+    if raw["version"] == 2 {
+        let report: text::Report = serde_json::from_value(raw)
+            .map_err(|e| format!("Invalid text renderer receipt: {e}"))?;
+        return report
+            .inspect(
+                body.ok_or("Renderer receipt requires a captured request body")?,
+                details,
+            )
+            .map(Some);
     }
-    .map_err(|e| format!("Invalid renderer receipt: {e}"))?;
+    let report: Report =
+        serde_json::from_value(raw).map_err(|e| format!("Invalid renderer receipt: {e}"))?;
     report
         .inspect(
             body.ok_or("Renderer receipt requires a captured request body")?,

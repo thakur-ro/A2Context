@@ -1,6 +1,6 @@
 use a2context::{
-    inspect, otlp, replay, replay_effects, Availability, Evidence, RecordedRequest,
-    RequestFragment, Run, TextRange,
+    inspect, otlp, replay, replay_effects, Availability, CompletedChoice, Evidence,
+    RecordedRequest, RequestFragment, Run, TextRange,
 };
 use replay::{CaptureAvailability, MatchRule, Operation, ReplayInterval, SamplingDesign};
 use replay_effects::{ComparisonTarget, OccurrenceTarget};
@@ -49,6 +49,90 @@ fn baseline_only_uses_the_planned_original_samples_and_match_rule() {
         replay::check_baseline(&case, &runs, |_| panic!("invalid case reached the runner"))
             .is_err()
     );
+}
+
+#[test]
+fn counts_all_tool_proposals_in_one_completed_chat_response() {
+    let (mut runs, mut case) = inputs();
+    case.match_rule = MatchRule::ToolCount;
+    assert!(replay::validate_case(&case, &runs).is_err());
+    let call = runs[0]
+        .calls
+        .iter_mut()
+        .find(|c| c.id == case.location.call_id)
+        .unwrap();
+    let mut first = call
+        .decisions
+        .iter()
+        .find(|d| d.id == case.location.decision_id)
+        .unwrap()
+        .clone();
+    let receipt = Evidence {
+        span_id: Some("model".into()),
+        field: "gen_ai.output.messages".into(),
+        message_index: Some(0),
+        part_index: None,
+    };
+    first.evidence = Evidence {
+        part_index: Some(0),
+        ..receipt.clone()
+    };
+    first.tool_call_id = Some("first".into());
+    let mut second = first.clone();
+    second.id = "second-proposal".into();
+    second.evidence.part_index = Some(1);
+    second.tool_call_id = Some("second".into());
+    second.outcome = json!(r#"{"window_days":14}"#);
+    call.decisions = vec![second, first];
+    call.completed_choice = Some(CompletedChoice {
+        reason: "tool_calls".into(),
+        evidence: receipt,
+    });
+    let grouped = replay::Choice {
+        kind: "tool_calls".into(),
+        label: "Tool proposals".into(),
+        outcome: json!([
+            {"name":"check_return_eligibility","arguments":{"window_days":30}},
+            {"name":"check_return_eligibility","arguments":{"window_days":14}}
+        ]),
+    };
+    let original = case.request.clone();
+    let report = replay::execute(&case, &runs, |body| {
+        Some(if *body == original {
+            let mut same_count = grouped.clone();
+            same_count.outcome[0]["name"] = json!("a_different_tool");
+            same_count
+        } else {
+            replay::Choice {
+                kind: "model_output".into(),
+                label: "Model answer".into(),
+                outcome: json!("Please check the policy."),
+            }
+        })
+    })
+    .unwrap();
+    assert_eq!(report.recorded, grouped);
+    assert_eq!(report.baseline_summary.matched, case.samples);
+    assert_eq!(report.variants[0].summary.unscored, 0);
+    assert_eq!(report.variants[0].difference_pp, Some(-100.0));
+    replay::validate_report(&report, &runs).unwrap();
+    let json = serde_json::to_value(replay::outcome_distributions(&[report]).unwrap()).unwrap();
+    assert_eq!(json[0]["buckets"][0]["selection"], 2);
+    assert_eq!(json[0]["buckets"][0]["status"], "match");
+    assert_eq!(json[0]["buckets"][1]["selection"], 0);
+
+    let mut malformed = grouped;
+    malformed.outcome[1]["arguments"] = Value::Null;
+    let result = replay::check_baseline(&case, &runs, |_| Some(malformed.clone())).unwrap();
+    assert_eq!(result.unscored, case.samples);
+
+    let call = runs[0]
+        .calls
+        .iter_mut()
+        .find(|c| c.id == case.location.call_id)
+        .unwrap();
+    call.decisions[0].evidence.message_index = Some(1);
+    assert!(replay::validate_case(&case, &runs).is_err());
 }
 
 #[test]
@@ -1189,6 +1273,57 @@ fn matches_selected_fields_across_output_formats_and_groups_compatible_rules() {
 }
 
 #[test]
+fn scores_presence_absence_and_unavailable_text_separately() {
+    let (mut runs, mut case) = inputs();
+    runs[0].calls[0].decisions[0].outcome = json!("Start here");
+    case.match_rule = MatchRule::TextPresence {
+        pattern: "(?i)artist tags".into(),
+        first_words: Some(3),
+    };
+    case.test_pair = true;
+    let report = replay::execute(&case, &runs, |request| {
+        let mut choice = runner(request);
+        let first = request["messages"][0]["content"] == "[context omitted]";
+        let second = request["messages"][1]["content"] == "[context omitted]";
+        choice.outcome = match (first, second) {
+            (true, false) => json!("Résumé ARTIST\ntags"),
+            (false, true) => json!("Find these later: artist tags"),
+            (true, true) => Value::Null,
+            _ => json!(""),
+        };
+        Some(choice)
+    })
+    .unwrap();
+    assert_eq!(report.baseline_summary.matched, 4);
+    assert_eq!(report.variants[0].summary.matched, 0);
+    assert_eq!(report.variants[0].summary.unscored, 0);
+    assert_eq!(report.variants[1].summary.matched, 4);
+    assert_eq!(report.pair.as_ref().unwrap().summary.unscored, 4);
+    replay::validate_report(&report, &runs).unwrap();
+    let rows =
+        serde_json::to_value(replay::outcome_distributions(std::slice::from_ref(&report)).unwrap())
+            .unwrap();
+    let buckets = rows[0]["buckets"].as_array().unwrap();
+    assert!(buckets
+        .iter()
+        .any(|b| b["status"] == "match" && b["selection"] == false));
+    assert!(buckets
+        .iter()
+        .any(|b| b["status"] == "alternative" && b["selection"] == true));
+    let whole = replay::rescore(
+        report,
+        &runs,
+        "anywhere",
+        MatchRule::TextPresence {
+            pattern: "(?i)artist tags".into(),
+            first_words: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(whole.variants[1].summary.matched, 0);
+}
+
+#[test]
 fn captures_values_from_paraphrases_and_keeps_ambiguous_trials_unscored() {
     let (mut runs, mut case) = inputs();
     runs[0].calls[0].decisions[0].outcome = json!("Return window is 30 days");
@@ -1319,4 +1454,201 @@ fn rescores_saved_trials_and_preserves_their_original_source() {
     assert_eq!(second.rescored_from.as_deref(), Some(case.id.as_str()));
     assert_eq!(second.variants[0].difference_pp, Some(0.0));
     replay::validate_report(&second, &runs).unwrap();
+}
+
+#[test]
+fn catalog_reference_plans_bind_one_absent_name_to_the_full_declaration() {
+    let tool = |name: &str, desc: &str| json!({"type":"function","function":{"name":name,"description":desc,"parameters":{"type":"object"}}});
+    let desc = "Résume the order. Use order_lookup to resolve its ID.";
+    for (description, extra, expected) in [
+        (desc, None, true),
+        (desc, Some(tool("order_lookup", "Find orders.")), false),
+        (desc, Some(tool("orders", "Duplicate.")), false),
+        (desc, Some(json!({"type":"tool_search"})), false),
+        ("Do not call order_lookup to resolve its ID.", None, false),
+        (
+            "Use order_lookup to resolve it. Call fetch_invoice to confirm it.",
+            None,
+            false,
+        ),
+    ] {
+        let (mut runs, _) = inputs();
+        let run = &mut runs[0];
+        let call = &mut run.calls[0];
+        let declaration = tool("orders", description);
+        let mut tools = vec![declaration.clone()];
+        tools.extend(extra);
+        let body = json!({"messages":[{"role":"user","content":"Find the order"}],"tools":tools});
+        call.recorded_request = Some(RecordedRequest {
+            body: body.to_string(),
+            evidence: call.context[0].evidence.clone(),
+        });
+        call.decisions.truncate(1);
+        call.decisions[0].kind = "model_output".into();
+        call.decisions[0].label = "Model answer".into();
+        call.decisions[0].outcome = json!("I cannot look that up.");
+        let mut item = call.context[0].clone();
+        item.kind = "tool_definition".into();
+        item.text = Some(declaration.to_string());
+        item.request_fragment = None;
+        call.context = vec![item];
+        let id = call.id.clone();
+        let plan = replay::catalog::plan(run, &id);
+        assert_eq!(plan.is_some(), expected, "{description}");
+        if let Some(plan) = plan {
+            assert_eq!(plan.reference.referenced_function, "order_lookup");
+            assert_eq!(
+                &description
+                    [plan.reference.text_range.start_byte..plan.reference.text_range.end_byte],
+                plan.reference.sentence
+            );
+            let batch = replay::batch::prepare(&plan.case, [&*run]).unwrap();
+            let mut edited = body.clone();
+            edited["tools"][0]["function"]["description"] = json!("Résume the order.");
+            let actual: Value = serde_json::from_str(&batch.conditions[1].body).unwrap();
+            assert_eq!(actual, edited);
+            run.calls[0].context[0].availability = Availability::Redacted;
+            assert!(replay::catalog::plan(run, &id).is_none());
+        }
+    }
+}
+
+#[test]
+fn edits_a_captured_user_text_part_without_changing_other_parts() {
+    let (mut runs, mut case) = inputs();
+    let call = &mut runs[0].calls[0];
+    let span_id = Some("1111111111111111".to_owned());
+    call.span_id.clone_from(&span_id);
+    let part = json!({"type":"text","text":"Show the archived order."});
+    let mut task = call.context[0].clone();
+    task.id = "user-task".into();
+    task.kind = "text".into();
+    task.role = Some("user".into());
+    task.text = Some(part.to_string());
+    task.evidence = Evidence {
+        span_id: span_id.clone(),
+        field: "gen_ai.input.messages".into(),
+        message_index: Some(0),
+        part_index: Some(0),
+    };
+    call.context.push(task);
+    case.request = json!({"messages":[
+        {"role":"user","content":[part.clone(),{"type":"image_url","image_url":{"url":"https://example.test/image"}}]},
+        {"role":"assistant","content":[part]},
+    ]});
+    call.recorded_request = Some(RecordedRequest {
+        body: case.request.to_string(),
+        evidence: Evidence {
+            span_id,
+            field: "a2context.request.body".into(),
+            message_index: None,
+            part_index: None,
+        },
+    });
+    case.interventions.truncate(1);
+    let edit = &mut case.interventions[0];
+    edit.context_id = "user-task".into();
+    edit.pointer = "/messages/0/content/0/text".into();
+    edit.replacement = "Show the current order.".into();
+    case.test_pair = false;
+    case.negative_control_context_id = None;
+    let fields = replay::request_field_matches(call, &case.request).unwrap();
+    let task = fields
+        .iter()
+        .find(|row| row.context_id == "user-task")
+        .unwrap();
+    assert!(task
+        .fields
+        .iter()
+        .any(|f| f.pointer == "/messages/0/content/0/text"));
+    assert!(!task
+        .fields
+        .iter()
+        .any(|f| f.pointer == "/messages/1/content/0/text"));
+    let plan = replay::batch::prepare(&case, &runs).unwrap();
+    let mut expected = case.request.clone();
+    expected["messages"][0]["content"][0]["text"] = json!("Show the current order.");
+    let actual: Value = serde_json::from_str(&plan.conditions[1].body).unwrap();
+    assert_eq!(actual, expected);
+    case.interventions[0].pointer = "/messages/1/content/0/text".into();
+    assert!(replay::validate_case(&case, &runs).is_err());
+}
+
+#[test]
+fn tool_reply_replay_binds_the_payload_to_its_received_message() {
+    let (mut runs, mut case) = inputs();
+    let call = &mut runs[0].calls[0];
+    let payload = r#"[{"rates":{"standard":76}}]"#;
+    let mut item = call.context[0].clone();
+    item.id = "received".into();
+    item.kind = "tool_call_response".into();
+    item.role = Some("tool".into());
+    item.evidence.field = "gen_ai.input.messages".into();
+    item.evidence.message_index = Some(0);
+    item.evidence.part_index = Some(0);
+    item.text =
+        Some(json!({"type":"tool_call_response","id":"request-1","response":payload}).to_string());
+    call.tool_results = vec![a2context::ToolResult {
+        tool_call_id: "request-1".into(),
+        outcome: Some(json!(payload)),
+        evidence: item.evidence.clone(),
+    }];
+    call.context.push(item);
+    case.request = json!({"messages":[{"role":"tool","tool_call_id":"request-1","content":payload},
+                                      {"role":"user","content":payload}]});
+    call.recorded_request = Some(RecordedRequest {
+        body: case.request.to_string(),
+        evidence: call.context[0].evidence.clone(),
+    });
+    case.interventions.truncate(1);
+    let edit = &mut case.interventions[0];
+    edit.context_id = "received".into();
+    edit.pointer = "/messages/0/content".into();
+    edit.replacement = payload.replace("76", "77");
+    case.test_pair = false;
+    case.negative_control_context_id = None;
+    let fields = replay::request_field_matches(call, &case.request).unwrap();
+    let found = fields.iter().find(|f| f.context_id == "received").unwrap();
+    assert_eq!(found.fields.len(), 1);
+    assert_eq!(found.fields[0].pointer, "/messages/0/content");
+    replay::validate_case(&case, &runs).unwrap();
+    case.interventions[0].pointer = "/messages/1/content".into();
+    assert!(replay::validate_case(&case, &runs).is_err());
+    case.interventions[0].pointer = "/messages/0/content".into();
+    case.request["messages"][1] = case.request["messages"][0].clone();
+    runs[0].calls[0].recorded_request.as_mut().unwrap().body = case.request.to_string();
+    assert!(replay::validate_case(&case, &runs).is_err());
+}
+
+#[test]
+fn links_an_edited_policy_value_to_a_consistent_proposed_argument() {
+    let (mut runs, mut case) = inputs();
+    case.interventions.truncate(1);
+    case.interventions[0].replacement = "Use a 60-day window for standard returns.".into();
+    case.match_rule = MatchRule::OutcomeFields {
+        pointers: vec!["/window_days".into()],
+    };
+    runs[0].calls[0].recorded_request = Some(RecordedRequest {
+        body: case.request.to_string(),
+        evidence: Evidence {
+            span_id: None,
+            field: "inference.request".into(),
+            message_index: None,
+            part_index: None,
+        },
+    });
+    let measure = |case: &replay::Case| {
+        let report = replay::execute(case, &runs, |request| Some(runner(request))).unwrap();
+        replay::validate_report(&report, &runs).unwrap();
+        replay::value_edit::effect(&runs[0], &runs[0].calls[0], &report, &report.variants[0])
+    };
+    let evidence = measure(&case).unwrap();
+    assert_eq!(evidence["original"], 30);
+    assert_eq!(evidence["replacement"], 60);
+    assert_eq!(evidence["bytes"], json!([6, 8]));
+    assert_eq!(evidence["edited_output"]["pointer"], "/window_days");
+    case.interventions[0].replacement = "Allow a 60-day window for standard returns.".into();
+    assert!(measure(&case).is_none());
+    case.interventions[0].replacement = "Use a 50-day window for standard returns.".into();
+    assert!(measure(&case).is_none());
 }

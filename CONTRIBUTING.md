@@ -51,10 +51,12 @@ PLAYWRIGHT_MODULE="$browser_tools/node_modules/playwright-core/index.mjs" \
 
 This runs the sidecar integration suite, synthetic exchange comparisons, browser journeys, both embedded UI bundle checks, container replacement, Rust API docs and installable crate verification. CI uses the same sidecar, browser and bundle targets. A local pass covers the host and container you ran it on. [Release checks](docs/validation.md)
 
+Before publishing a release candidate, update the [architecture diagram](docs/architecture.md#sidecar-architecture) and the README architecture summary against the candidate build. Verify that the diagram shows what runs in the application, what runs in the background, and where recommendations get their evidence. Check that the diagram renders on GitHub.
+
 ## Send a change
 
 Describe the workflow you were inspecting and the expected result. For an importer, include a minimal synthetic input and show which recorded fields it maps to. For a UI change, include the view and a way to reproduce it with a fixture. For a replay change, include the intervention and the outcome the runner scored.
 
 ## Public release scope
 
-Keep experiment code, run logs, raw traces, findings, draft reports and unpublished benchmarks in the ignored `research-local/` directory. Store captured data under `data/`. Use constructed examples and synthetic regression fixtures for the public tree. Maintainers publish to main when there is a substantial release milestone. Routine research stays on the developer's machine.
+Keep experiment code, run logs, raw traces, findings, draft reports and unpublished benchmarks in the ignored `research-local/` directory. Store captured data under `data/`. Use constructed examples and synthetic regression fixtures for the public tree. Keep `main` current with verified product changes. Tag a release when a build is ready for users to try.

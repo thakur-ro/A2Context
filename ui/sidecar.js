@@ -7,8 +7,9 @@ const filterNames = { after: "From", before: "Before", org: "Organization", user
   workflow: "Workflow", meta_key: "Metadata key", meta_value: "Metadata value" };
 let scope = Object.fromEntries(Object.keys(filterNames).filter((key) => query.has(key)).map((key) => [key, query.get(key)]));
 const interview = view === "findings" && [...query.keys()].every(key => key === "view" || Object.hasOwn(filterNames, key));
-const kindLabels = { tool_reference:"Tool-result reference", baseline_check:"Replay baseline", source_gap:"Source capture gap", prefill: "First-token test", replacement: "Replacement comparison", conflict: "Rule conflict", duplicate: "Exact repetition", replay: "Verified replay",
-  shared_identifier:"References from shared text", reference_link:"Reference link provenance", missing_tool_argument:"Missing tool argument", example_citation:"Citation from an example", capability_claim: "Reported tool limitation", candidate: "Candidate scores", shadow: "Proposal trials", token: "Token measurements", source_mask: "Source mask trials" };
+const kindLabels = { render_omission:"Source omitted by renderer", tool_choice:"Tool choice mismatch", empty_completion:"Empty completion", missing_quantity:"Quantity absent from tool records", tool_error:"Tool execution error", tool_dispatch_limit:"Tool call limit", tool_reference:"Tool-result reference", baseline_check:"Replay baseline", source_gap:"Source capture gap", prefill: "First-token test", replacement: "Replacement comparison", conflict: "Rule conflict", duplicate: "Exact repetition", replay: "Verified replay",
+  prompt_truncation:"Prompt truncation", inference_error:"Model call error", workflow_error:"Workflow error", output_limit:"Response length limit", scoped_observation:"Source and reply", answer_check:"Application check",
+  shared_passage:"Repeated prompt wording", shared_identifier:"References from shared text", newer_record:"Newer record seen earlier", repeated_tool_error:"Repeated tool error", citation_passage:"Wording from another passage", reference_link:"Reference link provenance", answer_field:"Answer from a different field", retrieval_slot:"Empty passage section", sqlite_column:"Unresolved SQLite column", argument_mapping:"Proposed code differs from tool documentation", argument_example:"Tool argument matches an example", missing_tool_argument:"Missing tool argument", tool_argument_bound:"Argument outside declared limit", example_citation:"Citation from an example", capability_claim: "Reported tool limitation", candidate: "Candidate scores", shadow: "Proposal trials", token: "Token measurements", source_mask: "Source mask trials" };
 const recommendationId = query.get("recommendation");
 const sourceHistoryKey = query.get("source_key");
 const factorId = query.get("factor");
@@ -129,6 +130,29 @@ function trend(rows) {
     element("span", { text: row.count }))));
 }
 
+function followThroughEvidence(detail) {
+  const count = detail.trials_per_arm;
+  const ref = ({span_id, field, message_index}) =>
+    span_id + " / " + field + (message_index == null ? "" : " / message " + message_index);
+  return element("div", {className:"feed"},
+    element("div", {className:"comparison"},
+      element("div", {}, element("strong", {text:"Original request"}),
+        element("span", {text:detail.baseline_proposals + " of " + count + " trials proposed a tool"})),
+      element("div", {}, element("strong", {text:"One instruction added"}),
+        element("span", {text:detail.edited_proposals + " of " + count + " trials proposed " + detail.tool}))),
+    detail.question && element("div", {}, element("strong", {text:"Captured task"}),
+      element("p", {text:detail.question}), element("p", {text:detail.recorded_reply})),
+    element("div", {}, element("strong", {text:"Instruction tested"}), element("p", {text:detail.instruction})),
+    element("div", {}, element("strong", {text:"Proposed arguments"}),
+      ...[...new Set(detail.arguments)].map(text => element("code", {className:"arm-answer", text}))),
+    element("p", {className:"label", text:"Both conditions used the same sampling setup. The runner recorded proposals without executing tools."}),
+    element("div", {className:"ambient-source"},
+      element("code", {text:"Tool execution · " + ref(detail.execution.evidence)}),
+      element("code", {text:"Delivered result · " + ref(detail.received.evidence)}),
+      element("code", {text:"Recorded reply · " + ref(detail.reply)}),
+      element("code", {text:"Instruction source · " + ref(detail.instruction_source)})));
+}
+
 function replayTrials(detail) {
   const m = detail.measurement;
   const original = detail.response_pair?.original;
@@ -152,16 +176,26 @@ function signed(number) {
   return (number > 0 ? "+" : "") + value;
 }
 
+// Older stored observations have pairwise odds but lack the two sequence scores.
+function candidateReadout(alternatives, scores, margin) {
+  if (!scores) return signed(margin) + " log odds";
+  return alternatives.map((choice, i) => choice.id + " " + tokenProbability(scores[i])).join(" · ");
+}
+
+function candidateLocation(detail) {
+  if (!detail.pointer) return "";
+  const range = detail.text_range;
+  return detail.pointer + (range ? " · UTF-8 bytes [" + range.start_byte + ", " + range.end_byte + ")" : "");
+}
+
 function candidateVisual(detail) {
-  const alternatives = detail.alternatives.map((entry) => entry.id);
-  const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
-  const readout = (label, margin, outside) => element("div", {},
+  const readout = (label, scores, margin, outside) => element("div", {},
     element("strong", { text: label }),
-    element("span", { text: margin === 0 ? "Tied" : alternatives[margin > 0 ? 0 : 1] + " favored" }),
-    element("p", { className: "label", text: signed(margin) + " log odds" }),
-    outside == null ? null : element("p", { text: percent.format(outside) + " probability outside this pair" }));
-  return element("div", { className: "comparison" }, readout("Original request", detail.baseline, detail.baseline_outside_pair),
-    readout("One source edited", detail.edited, detail.edited_outside_pair));
+    element("p", { text: candidateReadout(detail.alternatives, scores, margin) }),
+    outside == null ? null : element("p", { className: "label", text: tokenPercent.format(outside) + " outside these continuations" }));
+  return element("div", { className: "comparison" },
+    readout("Original request", detail.baseline_log_probs, detail.baseline, detail.baseline_outside_pair),
+    readout("One source edited", detail.edited_log_probs, detail.edited, detail.edited_outside_pair));
 }
 
 function tokenVisual(landmark) {
@@ -284,7 +318,227 @@ function overlappingAnchors(report) {
     element("small",{text:"First shared range per field, showing "+report.examples.length+" of "+plural(report.shared_fields,"field")+". Select disjoint ranges to test the sources separately."}));
 }
 
+function finishReasonSection(evidence) {
+  return {title:"Recorded finish reason",lines:evidence.map(e =>
+    e.span_id + " · " + e.field + " /" + e.message_index +
+    (e.field === "gen_ai.output.messages" ? "/finish_reason" : "") + " = length")};
+}
+
+function workflowStatusSection(detail) {
+  const root = detail.status_evidence;
+  return {title:"Enclosing workflow status",lines:[root.span_id + " · " + root.field + " = ERROR",
+    detail.end_evidence.field + " · " + detail.ended_at,
+    detail.reported_error?.name || "",
+    detail.application_reply_captured ? "Application reply captured" : "Application reply capture unavailable"].filter(Boolean)};
+}
+
+function toolChoiceSections(detail) {
+  if (detail.limit_evidence) {
+    const location = evidence => evidence.span_id + " · " + evidence.field;
+    return [
+      {title:"Reported dispatch limit",lines:[location(detail.limit_evidence)]},
+      ...detail.denials.map(denial => ({title:denial.tool,lines:[
+        "Proposal · " + location(denial.proposal_evidence),
+        "Final request · " + location(detail.request_evidence) + " / " + denial.request_pointer,
+        "Invocation · " + denial.invocation,
+      ]})),
+      {title:"Application reply",lines:[
+        location(detail.reply_evidence) + " · UTF-8 bytes " + detail.reply_bytes.join("–"),
+      ]},
+    ];
+  }
+  if (detail.end_evidence && detail.last_response) {
+    const reply = detail.last_response;
+    return [
+      workflowStatusSection(detail),
+      {title:"Last recorded model response",lines:[reply.span_id + " · " + reply.field]},
+    ];
+  }
+  if (detail.finish_evidence) return [
+    {title:"Model call",lines:[detail.model || "Model name unavailable"]},
+    finishReasonSection(detail.finish_evidence),
+  ];
+  if (detail.status_evidence) return [
+    {title:"Model call",lines:[detail.model || "Model name unavailable",
+      ...(detail.request_evidence ? [detail.request_evidence.span_id + " · " + detail.request_evidence.field] : [])]},
+    {title:"Recorded status",lines:[detail.status_evidence.span_id + " · " + detail.status_evidence.field + " = ERROR",
+      "No reply or tool proposal was captured on this span."]},
+    ...(detail.workflow_status ? [workflowStatusSection(detail.workflow_status)] : []),
+  ];
+  const finish = detail.finish;
+  if (detail.proposal_count) return [
+    {title:"Request setting",lines:[detail.request_evidence.span_id + " · " + detail.request_evidence.field,
+      detail.request_pointer + " = false"]},
+    {title:"Completed reply · " + plural(detail.proposal_count,"tool proposal"),lines:[
+      finish.evidence.field + " · /" + finish.evidence.message_index + "/finish_reason = " + finish.reason,
+      ...detail.proposals.map(({tool,invocation,evidence}) => tool + " · " + invocation + " · " +
+        evidence.span_id + " · /" + evidence.message_index + "/parts/" + evidence.part_index),
+      ...(detail.proposal_count > detail.proposals.length ? ["Additional proposals omitted from this view."] : [])
+    ]}
+  ];
+  if (!Object.hasOwn(detail,"choice")) return [
+    {title:"Model request",lines:[detail.request_evidence.span_id + " · " + detail.request_evidence.field]},
+    {title:"Completed reply",lines:["No text or tool call recorded",finish.evidence.span_id + " · " +
+      finish.evidence.field + " · /" + finish.evidence.message_index + "/finish_reason = " + finish.reason]},
+    ...emptyContinuationSections(detail.continuation)
+  ];
+  return [
+    {title:"Requested tool choice",lines:[JSON.stringify(detail.choice), detail.request_evidence.field + " · /tool_choice"]},
+    {title:"Completed reply",lines:[detail.tool ? "Proposed " + detail.tool : "Text reply",
+      finish.evidence.field + " · /0/finish_reason = " + finish.reason,
+      detail.output_evidence.span_id + " · " + detail.decision]},
+    ...toolChoiceReceiptSections(detail)
+  ];
+}
+
+function emptyContinuationSections(continuation) {
+  if (!continuation) return [];
+  const {request_evidence:request, request_pointer:pointer, finish, output_evidence:output, outcome} = continuation;
+  const description = {
+    empty:"The next call also returned no text or tool proposal.",
+    tool_proposal:"The next call returned a tool proposal.",
+    text:"The next call returned text.",
+    unverified:"The outcome of the next call is unverified.",
+  }[outcome];
+  return [{title:"Empty turn in the next request",lines:[
+    request.span_id + " · " + request.field + " · " + pointer,
+    description,
+    ...(output ? [output.span_id + " · " + output.field + " · /" + output.message_index + "/parts/" + output.part_index]
+      : finish && outcome === "empty" ? [finish.evidence.span_id + " · " + finish.evidence.field + " · /" +
+        finish.evidence.message_index + "/finish_reason = " + finish.reason] : []),
+  ]}];
+}
+
+function toolChoiceReceiptSections(detail) {
+  const receipt = detail.prior_tool_receipt;
+  return receipt ? [{title:"Tool result in this request",lines:[
+    receipt.tool, detail.request_evidence.span_id + " · " + detail.request_evidence.field + " · " + receipt.request_pointer,
+    receipt.execution_evidence.span_id + " · " + receipt.execution_evidence.field,
+  ]}] : [];
+}
+
+function toolErrorSections(detail) {
+  const {status_evidence:status, following} = detail;
+  const sections = detail.child_errors ? [{title:"Error inside the tool", lines:detail.child_errors.map(child =>
+    child.match === "exception_message"
+      ? child.type + ": " + child.message + " · " + child.span +
+        (child.result_pointer ? " · " + child.result_evidence.field + " " + child.result_pointer : "") +
+        " · result bytes " + child.bytes.join("–")
+      : child.span + " · status.code = ERROR · error.type = " + child.type + " · result bytes " + child.bytes.join("–"))}] :
+    [{title:"Tool execution", lines:[status.span_id + " · " + status.field + " = ERROR"]}];
+  if (detail.returned_result) {
+    const {invocation,evidence} = detail.returned_result;
+    sections[0].lines.push(evidence.span_id + " · " + evidence.field + " · " + invocation);
+  }
+  if (detail.reported_error) {
+    const {name,evidence} = detail.reported_error;
+    sections.push({title:"Reported error type",lines:[name, evidence.span_id + " · " + evidence.field]});
+  }
+  if (detail.workflow_status) sections.push(workflowStatusSection(detail.workflow_status));
+  const change = detail.result_change;
+  if (change) {
+    const {receipt, field, proposal, executed_arguments: executed} = change;
+    const {execution_evidence: execution, request_evidence: request} = receipt;
+    sections.unshift({title:"Value returned by " + receipt.tool,lines:[JSON.stringify(field.original),
+      execution.span_id + " · " + execution.field + " · result field " + field.field]},
+      {title:"Value in the model request",lines:[JSON.stringify(field.received),
+        request.span_id + " · " + receipt.received.pointer + " · result field " + field.field]},
+      {title:"Argument in the linked failed call",lines:[field.argument + " = " + JSON.stringify(field.received),
+        proposal.span_id + " · " + proposal.field, executed.span_id + " · " + executed.field]});
+  }
+  const path = detail.propagation;
+  if (path) {
+    sections.push({title:"Exception in " + (path.stage_name || "nested step"), lines:[path.kind,
+      path.stage + " · events[" + path.stage_event + "]"]},
+      {title:"Workflow exception", lines:[path.root + " · events[" + path.root_event + "]"]});
+    if (path.last_tool_response) {
+      const {evidence, invocation, excerpt, truncated} = path.last_tool_response;
+      sections.push({title:"Tool response in the last model input", lines:[excerpt + (truncated ? "…" : ""),
+        invocation + " · " + evidence.field + "[" + evidence.message_index + "].parts[" + evidence.part_index + "]"]});
+    }
+    if (path.model_span) sections.push({title:"Last completed model call in the step",
+      lines:[path.model_span, ...(path.finish_reason ? ["gen_ai.output.messages[0].finish_reason = " + path.finish_reason] : [])]});
+  }
+  if (following) {
+    sections.push({title:"Request containing the result", lines:[following.call + " · " + following.request_evidence.field,
+      following.pointer + " · invocation " + following.invocation]},
+      {title:following.response === "tool_proposal" ? "Tool proposal" : "Text reply",
+       lines:[following.call + " · " + following.output_evidence.field + " · " + following.decision]});
+    if (following.exception) {
+      const exception = following.exception;
+      sections.push({title:"Matching tool exception", lines:[exception.type,
+        exception.span + " · events[" + exception.event_index + "].exception.message"]});
+    }
+  } else if (!path) {
+    sections.push({title:"Model response", lines:["The captured evidence does not link this result to a later model output."]});
+  }
+  if (following?.history_match) {
+    const match = following.history_match;
+    sections.push({title:"Different invocation IDs",lines:[
+      "Execution " + match.execution_invocation + " · request " + following.invocation,
+      "The earlier request history, tool name, arguments and result match. Proposal " + match.proposal_call + " · " + match.proposal_decision]});
+  }
+  if (detail.recovery) {
+    const {execution, delivery, application_reply:reply} = detail.recovery;
+    sections.push({title:"Follow-up execution",lines:[execution.call + " · " + execution.status_evidence.field + " = OK",
+      execution.arguments.field, execution.result_evidence.field]},
+      {title:"Result in the final model request",lines:[delivery.call + " · " + delivery.request_evidence.field,
+        delivery.pointer + " · invocation " + delivery.invocation]},
+      {title:"Recorded application reply",lines:[reply.span_id + " · " + reply.field,
+        "The application returned the final model reply."]});
+  }
+  const comparison = detail.contract_difference;
+  if (comparison) {
+    sections.push({title:"Tool’s own declaration", lines:[
+      comparison.native_evidence.span_id + " · " + comparison.native_evidence.field,
+      ...comparison.fields.map(f => f.native_pointer + " · absent from the top-level required list")]},
+      {title:"Declaration sent to the model", lines:[
+        comparison.proposal_call + " · " + comparison.request_evidence.field,
+        ...comparison.fields.map(f => f.request_pointer + " · " + f.name),
+        (comparison.missing_argument_error ? "The model omitted this field in invocation " : "The model supplied these fields in invocation ") + comparison.invocation + "."]});
+    if (comparison.missing_argument_error) {
+      const error = comparison.missing_argument_error;
+      sections.push({title:"Missing argument reported",lines:[error.message,error.evidence.span_id + " · " + error.evidence.field]});
+    }
+  }
+  const undeclared = detail.undeclared_arguments;
+  if (undeclared) {
+    sections.push({title:"Advertised schema",lines:[
+      undeclared.proposal_call + " · " + undeclared.request_evidence.field,
+      undeclared.schema_pointer + " = false"]},
+      {title:"Arguments from the failed call",lines:[
+        undeclared.fields.length ? undeclared.fields.join(", ") : plural(undeclared.field_count,"undeclared field"),
+        ...(undeclared.fields.length > 0 && undeclared.fields.length < undeclared.field_count
+          ? [plural(undeclared.field_count - undeclared.fields.length,"additional field")] : []),
+        undeclared.proposal_evidence.span_id + " · " + undeclared.proposal_evidence.field,
+        undeclared.executed_arguments.span_id + " · " + undeclared.executed_arguments.field + " · " + undeclared.invocation]});
+  }
+  return sections;
+}
+
+function promptProcessingSections(receipt, finishEvidence) {
+  return [
+    {title:"Captured request",lines:[receipt.request.span_id + " · " + receipt.request.field]},
+    {title:"Runtime token counts",lines:[
+      receipt.rendered_tokens.toLocaleString() + " rendered · " + receipt.processed_tokens.toLocaleString() + " processed",
+      receipt.receipt.span_id + " · " + receipt.receipt.field,
+    ]},
+    ...(finishEvidence?.length ? [finishReasonSection(finishEvidence)] : []),
+  ];
+}
+
 function visual(kind, detail, rows = []) {
+  if (detail.tool_count_change) return toolCountComparison(detail.tool_count_change);
+  if (kind === "answer_check") return answerCheckEvidence(detail);
+  if (kind === "scoped_observation") return scopedObservationEvidence(detail);
+  if (kind === "tool_argument_bound") return A2ContextA2UI.evidenceSections("tool-argument-bound",{
+    title:"Argument and declared limit",sections:proposalSections(detail)});
+  if (kind === "prompt_truncation") return A2ContextA2UI.evidenceSections("prompt-processing",{
+    title:"Request and runtime receipt",sections:promptProcessingSections(detail.prompt_processing,detail.finish_evidence)});
+  if (["tool_choice","empty_completion","inference_error","workflow_error","output_limit","tool_dispatch_limit"].includes(kind)) return A2ContextA2UI.evidenceSections("chat-completion",{
+    title:kind === "inference_error" ? "Model call and status" : "Request and reply",sections:toolChoiceSections(detail)});
+  if (kind === "tool_error") return comparisonTable(["Evidence","Location"], toolErrorSections(detail).map(section =>
+    element("tr",{},element("th",{scope:"row",text:section.title}),element("td",{text:section.lines.join(" · ")}))));
   if (kind === "baseline_check") {
     const {attempted,completed,unscored=0,matched} = detail.measurement.baseline;
     return comparisonTable(["Original request","Trials"],[
@@ -312,9 +566,113 @@ const jointPatterns = {
   unresolved: "At least one condition has no consistent proposal",
 };
 
+function measuredToolArgument(detail) {
+  const rule = detail.match_rule;
+  if (detail.outcome?.kind !== "tool_call" || rule?.kind !== "outcome_fields" || rule.pointers.length !== 1) return null;
+  const pointer = rule.pointers[0];
+  if (!/^\/[A-Za-z_][A-Za-z0-9_]*$/.test(pointer)) return null;
+  let args = detail.outcome.outcome;
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { return null; }
+  }
+  const key = pointer.slice(1);
+  if (!args || !Object.hasOwn(args,key)) return null;
+  const value = args[key];
+  if (value !== null && typeof value === "object") return null;
+  const literal = JSON.stringify(value);
+  if (literal.length > 64) return null;
+  return detail.outcome.label + " with " + key + " = " + literal;
+}
+
+function recommendationTitle(card) {
+  if (["scoped_observation","answer_check"].includes(card.kind) && card.threads > 1)
+    return findingTitle(card.kind,card.evidence.detail) + " in " + plural(card.threads,"conversation");
+  if (card.evidence.detail.retrieval_expansion && card.threads > 1)
+    return "Adding the same retrieved records changed replies in " + plural(card.threads,"conversation");
+  const order = card.evidence.detail.tool_record_order;
+  if (order && card.threads > 1) return "Changing the order of " + order.tool + " results changed the quote in " + plural(card.threads,"conversation");
+  return findingTitle(card.kind,card.evidence.detail);
+}
+
+function recommendationObservation(card) {
+  const detail = card.evidence.detail;
+  const observation = findingDetail(card.kind,detail);
+  if (["scoped_observation","answer_check"].includes(card.kind) && card.occurrences > 1) return "Example · " + observation;
+  if (card.kind !== "prompt_truncation" || !detail.finish_evidence) return observation;
+  return observation + (card.occurrences === 1 ? " The reply also reached its length limit." :
+    " A length stop was also recorded on " + card.paired_limits + " of " + plural(card.occurrences,"call") + ".");
+}
+
 function findingTitle(kind, detail) {
+  if (kind === "answer_check") return detail.reason === "scope_mismatch" ? "The reply changed the checked scope" : "The reply disagreed with the application check";
+  if (kind === "scoped_observation") return {
+    false_unavailable:"The reply marked available data as missing",
+    false_available:"The reply gave a value for a missing observation",
+    scope_mismatch:"The reply used a different observation scope",
+    unit_mismatch:"The reply used a different display unit",
+    value_mismatch:"The reply disagreed with the delivered value",
+  }[detail.reason];
+  if (kind === "render_omission") return "Removing " + detail.pointer + " left the rendered prompt unchanged";
+  if (kind === "prompt_truncation") return "The serving runtime shortened the prompt";
+  if (kind === "empty_completion") return "The model endpoint finished without text or a tool call";
+  if (kind === "inference_error") return detail.workflow_status ?
+    "The workflow ended with an error after a failed model call" : "A model call reported an error";
+  if (kind === "workflow_error") return "The workflow reported an error after a model response";
+  if (kind === "tool_dispatch_limit") return "The workflow reached its tool call limit";
+  if (kind === "output_limit") return "A model response reached its length limit";
+  if (kind === "tool_choice") return detail.proposal_count ? "Multiple tool proposals with parallel calls disabled" :
+    detail.tool ? "The endpoint proposed a tool outside the requested choice" : "The request required a tool and received a text reply";
+  if (kind === "newer_record") return "The retriever previously returned a newer record";
+  if (kind === "answer_field") return "The question names “" + detail.requested + "” and the reply matches “" + detail.cell.field + "”";
+  if (kind === "retrieval_slot") return "The same reply followed an empty passage section on " + detail.blank + " different questions";
+  if (kind === "missing_quantity") return "The reply reported " + detail.claim.claimed + " " + detail.claim.unit + ", a value missing from " + detail.claim.field;
+
+  if (detail.follow_through) return "An instruction edit changed the next reply to a " + detail.follow_through.tool + " proposal";
+  if (detail.tool_count_change) {
+    const {original,edited} = detail.tool_count_change;
+    return "The edit changed the number of tool proposals from " + original + " to " + edited;
+  }
+  if (detail.tool_record_order) {
+    const order = detail.tool_record_order;
+    return "Reversing the tool results changed the quote from $" + order.original + " to $" + order.reversed;
+  }
+  if (detail.value_edit?.appended_record) return "The output changed to " + detail.value_edit.replacement + " after one tool record was added in replay";
+  if (detail.value_edit) return "The output value followed the source edit from " + detail.value_edit.original + " to " + detail.value_edit.replacement;
+  if (detail.retrieval_expansion) return "Adding retrieved records changed the answer from " + detail.retrieval_expansion.original + " to " + detail.retrieval_expansion.expanded;
+  if (detail.passage_omission) return detail.passage_omission.omitted.id + " was withheld in replay";
+  if (detail.passage_order) return plural(detail.passage_order.moved.length,"retrieved passage") + " changed position in replay";
+  if (detail.retrieval_order) return "Reversing the retrieved records changed the answer from " + detail.retrieval_order.original + " to " + detail.retrieval_order.reversed;
+  if (detail.catalog_order) return "Moving two tools changed the proposal from " + detail.catalog_order.original + " to " + detail.catalog_order.alternative;
+  if (detail.catalog_edit) return "Tested a reference to an unlisted function in " + detail.catalog_edit.tool;
+  if (kind === "shadow") {
+    const target = measuredToolArgument(detail);
+    const trials = detail.measurement;
+    if (target && trials?.baseline.completed && trials.variant.completed) {
+      return target + " appeared in " + trials.baseline.matched + "/" + trials.baseline.completed +
+        " original trials and " + trials.variant.matched + "/" + trials.variant.completed + " edited trials";
+    }
+  }
+  if (kind === "tool_error" && detail.propagation) return (detail.propagation.stage_name || detail.tool || "A nested step") + " reported the workflow exception";
+  if (kind === "tool_error" && detail.contract_difference?.missing_argument_error) return detail.tool + " failed on an optional argument";
+  if (kind === "tool_error" && detail.undeclared_arguments) return "A failed " + detail.tool + " call used undeclared arguments";
+  if (kind === "tool_error" && detail.child_errors?.some(child => child.match === "exception_message"))
+    return (detail.tool || "The tool") + " passed an exception message to the model";
+  if (kind === "tool_error" && detail.child_errors) return (detail.tool || "The tool") + " returned an underlying error type to the model";
+  if (kind === "tool_error" && detail.result_change) return detail.tool + " failed with a value from a changed tool result";
+  if (kind === "tool_error" && detail.recovery) return "A follow-up ran after " + detail.tool + " reported an error";
+  if (kind === "tool_error" && detail.reported_error) return detail.tool + " reported " + detail.reported_error.name;
+  if (kind === "tool_error") return detail.tool ? detail.tool + " reported an error" : "Tool errors with no captured tool name";
+  if (kind === "shared_passage") return detail.experiment?.section === "marked_example" ? "A reply reused wording from a worked example" : "A reply reused wording from a shared prompt passage";
   if (kind === "shared_identifier") return "The reply cites " + detail.matches.map(m => m.key).join(", ");
+  if (kind === "repeated_tool_error") return "The model received the same " + detail.tool + " error twice";
+  if (kind === "citation_passage") return "The reply cites passage " + detail.cited.number + " and uses wording from passage " + detail.located.number;
   if (kind === "reference_link") return "A cited link first appears in the reply";
+  if (kind === "sqlite_column") return "SQLite could not resolve " + detail.column + " in the proposed query";
+  if (kind === "argument_mapping") return detail.tool + " proposed " + detail.field + " " + detail.proposed + ". The tool lists " + detail.documented + " for " + detail.label;
+  if (kind === "argument_example") return detail.matches.length === 1
+    ? "The proposed " + detail.tool + "." + detail.matches[0].field + " matched its example"
+    : detail.matches.length + " arguments to " + detail.tool + " matched their examples";
+  if (kind === "tool_argument_bound") return detail.tool + " proposed " + detail.check.field + " outside its declared limit";
   if (kind === "missing_tool_argument") return detail.tool + " proposal omitted " + JSON.stringify(detail.check.field);
   if (kind === "example_citation") return "The reply cited a key from a formatting example";
   if (kind === "capability_claim") return "The reply reported a tool limitation with " + detail.tool + " listed";
@@ -347,6 +705,13 @@ function findingTitle(kind, detail) {
   if (kind === "duplicate") return "The same input appears " + detail.copies + " times";
   if (kind === "candidate") {
     const id = sourceName(detail.sources[0]);
+    if (detail.baseline_log_probs && detail.edited_log_probs) {
+      const changes = detail.baseline_log_probs.map((before, i) => Math.abs(Math.exp(before) - Math.exp(detail.edited_log_probs[i])));
+      const i = changes[0] >= changes[1] ? 0 : 1;
+      const before = tokenProbability(detail.baseline_log_probs[i]);
+      const after = tokenProbability(detail.edited_log_probs[i]);
+      if (before !== after) return "Editing " + id + " moved " + detail.alternatives[i].id + " from " + before + " to " + after;
+    }
     if (detail.baseline * detail.edited < 0) return "Editing " + id + " switched the preferred alternative";
     return "Editing " + id + " shifted candidate scores";
   }
@@ -368,13 +733,125 @@ function findingTitle(kind, detail) {
 }
 
 function findingDetail(kind, detail) {
+  if (detail.tool_count_change) {
+    const {original,edited,trials} = detail.tool_count_change;
+    return "Each original trial returned " + plural(original,"tool proposal") + ". Each edited trial returned " +
+      plural(edited,"tool proposal") + ". There were " + plural(trials,"trial") + " per condition.";
+  }
+  if (kind === "render_omission") return detail.renderer + " produced the same " + detail.bytes + " bytes after source removal. Editing " + detail.control + " changed the rendered prompt.";
+  if (kind === "prompt_truncation") {
+    const receipt = detail.prompt_processing;
+    return "The runtime processed " + receipt.processed_tokens.toLocaleString() + " of " +
+      receipt.rendered_tokens.toLocaleString() + " rendered prompt tokens on this call.";
+  }
+  if (kind === "empty_completion") return "The model call ended without text or a tool proposal." +
+    (detail.continuation ? " The next request included an empty assistant turn." : "");
+  if (kind === "inference_error") return detail.workflow_status ?
+    "The enclosing workflow ended with an error after this model call failed. Application reply capture is unavailable." :
+    "This model call reported an error. No reply or tool proposal was captured on the same span.";
+  if (kind === "workflow_error") return "The enclosing workflow span reported an error after the last recorded model response.";
+  if (kind === "tool_dispatch_limit") return "The final model request carried " +
+    plural(detail.denials.length,"rejected operation") + " after the workflow reported its tool call limit.";
+  if (kind === "output_limit") return detail.finish_evidence.length === 1 ? "The provider recorded a length stop for one response choice." :
+    "The provider recorded a length stop for " + plural(detail.finish_evidence.length,"response choice") + ".";
+  if (kind === "tool_choice") {
+    if (detail.proposal_count) return "The request set parallel_tool_calls to false. The completed reply contained " +
+      plural(detail.proposal_count,"tool proposal") + ".";
+    const choice = detail.choice?.function?.name || detail.choice;
+    return "The request set tool_choice to " + JSON.stringify(choice) + ". The endpoint finished with " +
+      (detail.tool ? "a proposal for " + detail.tool : "a text reply") + ".";
+  }
+  if (kind === "newer_record") {
+    const a = detail.current.record, b = detail.peer.record;
+    return "This request received the " + a.date + " record. An earlier conversation received the " + b.date +
+      " record for " + Object.values(a.identity).join(" · ") + ". " +
+      (a.value === b.value ? "Both measurements have the same value." : "The recorded values differ.");
+  }
+  if (kind === "answer_field") return "The model returned “" + detail.answer + "”. That value occurs in one other field among the supplied records.";
+  if (kind === "answer_check") return detail.reason === "scope_mismatch"
+    ? "The result in the request covered " + observationScope(detail.target) + ". The reply named " + observationScope(detail.reply) + "."
+    : "The application returned " + detail.result.value + ". The model replied with " + detail.reply.value + ".";
+  if (kind === "scoped_observation") {
+    const {expected,reply} = detail;
+    if (detail.reason === "unit_mismatch") return "The request specified “" + expected.unit + "”. The reply used “" + reply.unit + "”.";
+    if (detail.reason === "scope_mismatch") {
+      const keys = new Set([...Object.keys(expected.scope),...Object.keys(reply.scope)]);
+      const changed = [...keys].filter(key => expected.scope[key] !== reply.scope[key]);
+      return "The reply changed the observation scope for " + changed.join(", ") + ".";
+    }
+    return "Expected " + observationValue(expected) + ". The reply returned " + observationValue(reply) + ".";
+  }
+  if (kind === "retrieval_slot") return "The model replied “" + detail.reply + "” on all " + detail.blank + " empty requests and on " + detail.filled_same + " of " + detail.filled + " comparable requests with passages.";
+  if (kind === "missing_quantity") return detail.claim.tool + " supplied " + plural(detail.claim.records,"record") + " for this comparison.";
+
+  if (detail.follow_through) {
+    const {trials_per_arm: count, tool} = detail.follow_through;
+    return "0 of " + count + " original replays proposed a tool. " + count + " of " + count + " edited replays proposed " + tool + ".";
+  }
+  if (detail.tool_record_order) return detail.tool_record_order.question;
+  if (detail.value_edit) return "The original and edited value each appeared in all " + detail.value_edit.trials + " trials for that request.";
+  if (detail.retrieval_expansion) return detail.retrieval_expansion.question;
+  if (detail.passage_omission || detail.passage_order) return (detail.passage_omission || detail.passage_order).question;
+  if (detail.retrieval_order) return detail.retrieval_order.question + " · " + plural(detail.retrieval_order.documents.length,"retrieved record") + ", " + plural(detail.retrieval_order.trials,"trial") + " in each order.";
+  if (detail.catalog_order) return "The original choice held in all " + detail.catalog_order.trials_per_order + " trials when two other tools moved.";
+  if (detail.catalog_edit) return "The captured tool description said “" + detail.catalog_edit.sentence +
+    "” The request did not list " + detail.catalog_edit.unlisted + ".";
+  if (kind === "tool_error" && detail.propagation) {
+    const path = detail.propagation;
+    return (path.stage_name || "A nested step") + " and the workflow root recorded the same " + path.kind + " exception." +
+      (path.finish_reason ? " The last completed model call inside that step reported “" + path.finish_reason + "”." : "");
+  }
+  if (kind === "tool_error") {
+    if (detail.undeclared_arguments) {
+      const {fields,field_count:total} = detail.undeclared_arguments;
+      const names = fields.length && fields.length === total ? " · " + fields.join(", ") : "";
+      return "The proposed and executed arguments both included " + plural(total,"field") +
+        " the advertised schema forbids" + names + ".";
+    }
+    if (detail.result_change) {
+      const {receipt, field} = detail.result_change;
+      return receipt.tool + " returned " + JSON.stringify(field.original) + " at " + field.field +
+        ". The model received " + JSON.stringify(field.received) + " and proposed it at " + field.argument +
+        ". The linked execution reported an error.";
+    }
+    if (detail.contract_difference?.missing_argument_error) return "The call omitted " + detail.contract_difference.fields[0].name +
+      ". The model’s schema required it. The tool’s own required list omitted it.";
+    if (detail.contract_difference) return "The model supplied " + detail.contract_difference.fields.map(f => f.name).join(", ") +
+      ". Its request listed these fields as required. The tool’s own required list omitted them. The execution reported an error.";
+    if (detail.child_errors) return "A nested operation reported " + detail.child_errors.map(child => child.type).join(", ") +
+      ". The model received the matching tool result and " + (detail.following.response === "tool_proposal" ? "proposed a tool call." : "wrote a reply.");
+    if (detail.recovery) return "The follow-up tool reported OK. Its result reached the model that produced the captured application reply.";
+    if (!detail.following) return "The tool reported an error. How the workflow handled it is still unknown.";
+    if (detail.following.exception) return "The model received the exception message and " +
+      (detail.following.response === "tool_proposal" ? "proposed a tool call." : "returned a text reply.");
+    return "A later model request ended with the matching tool result. The model " +
+      (detail.following.response === "tool_proposal" ? "proposed a tool call." : "returned a text reply.");
+  }
+  if (kind === "shared_passage") return detail.question ? "The user asked “" + detail.question + "”" : "The reply repeats a passage shared by two different requests.";
   if (kind === "shared_identifier") return "These identifiers appear in the same input lines in two conversations. None appears in the parts of this request that changed. Check whether they refer to a source for this question.";
+  if (kind === "repeated_tool_error") return "The model received two matching results for the same arguments: " + detail.result;
+  if (kind === "citation_passage") return "The words “" + detail.source_phrase + "” occur in " + detail.located.id + ".";
   if (kind === "reference_link") return "The reply cites a destination absent from the captured messages. Check it against the retrieved source.";
-  if (kind === "missing_tool_argument") return "The tool definition required " + detail.check.argument_pointer + ". The captured proposal omitted that field.";
+  if (kind === "sqlite_column") {
+    if (detail.runtime_error) return "The tool returned the same column error when it ran this query.";
+    const names = detail.declared_in.map(i => detail.tables[i]);
+    return names.length ? "A column with this name appears in " + names.join(", ") + ". Check the tables and aliases used in the query." :
+      "The captured table definitions have no column with this name. Check the schema supplied to the model.";
+  }
+  if (kind === "argument_mapping") return "The user mentioned " + JSON.stringify(detail.mention.text) + ". Check whether this field should filter on that label before dispatch.";
+  if (kind === "argument_example") return "The proposed value matched a documented example for the same parameter. It was absent from the captured message text. A replay can test whether changing the example changes the proposal.";
+  if (kind === "tool_argument_bound") {
+    const {field, value, keyword, limit} = detail.check;
+    const label = {minimum:"minimum", maximum:"maximum", exclusiveMinimum:"exclusive minimum", exclusiveMaximum:"exclusive maximum"}[keyword];
+    return "The proposal supplied " + field + " = " + value + ". The advertised " + label + " was " + limit + "." +
+      (detail.linked_failure ? " The linked execution received the same arguments and reported an error." : "");
+  }
+  if (kind === "missing_tool_argument") return "The tool definition required " + detail.check.argument_pointer + ". The captured proposal omitted that field." +
+    (detail.linked_failure ? " The linked execution received the same arguments and reported an error." : "");
   if (kind === "example_citation") return detail.key + " appeared in the example and in the model’s reply. It did not label any captured passage.";
   if (kind === "capability_claim") return "Reply excerpt: “" + detail.reply + "” · " + detail.pointer + " · " + detail.description;
   if (kind === "tool_reference") return detail.reference.pointer + (detail.reference.has_invocation_id ?
-    " · Earlier assistant invocations with the same ID: " + detail.reference.matching_prior_calls :
+    " · Earlier invocations with the same ID: " + detail.reference.matching_prior_calls :
     " · The tool message has no usable tool_call_id.");
   if (kind === "baseline_check") {
     const {attempted,completed,unscored=0} = detail.measurement.baseline;
@@ -589,10 +1066,10 @@ function investigation(href, title, description, detail) {
 }
 
 function factorRow(factor, featured = false) {
-  const signals = { baseline_check:"Replay baseline", source_gap:"Source capture gap", routing_repeats:"Repeats disagreed", routing: factor.routing_inputs > 1 ? "Routing tests on " + plural(factor.routing_inputs, "input") : "Instruction and tool test", prefill: "First-token sensitivity", variation: "Edit effects varied across inputs", order: "Results varied with source order", replacement: "Results varied across wordings", joint_proposal: "Only the joint edit changed the proposal", joint: "Only the joint edit changed the match rate", flip: "Choice flipped", replay: "Replay outcome shifted", shadow: "Proposal comparison",
+  const signals = { tool_choice:"Tool choice mismatch", tool_error:"Tool execution error", baseline_check:"Replay baseline", source_gap:"Source capture gap", routing_repeats:"Repeats disagreed", routing: factor.routing_inputs > 1 ? "Routing tests on " + plural(factor.routing_inputs, "input") : "Instruction and tool test", prefill: "First-token sensitivity", variation: "Edit effects varied across inputs", order: "Results varied with source order", replacement: "Results varied across wordings", joint_proposal: "Only the joint edit changed the proposal", joint: "Only the joint edit changed the match rate", flip: "Choice flipped", replay: "Replay outcome shifted", shadow: "Proposal comparison",
     token: "Token score shifted", source_mask: "Source masks tested", sandbox_dispatch: "Sandbox state preserved",
     sandbox_regression: "Expected state missed with check", score: "Preference shifted", conflict: "Conflicting rules",
-    shared_identifier:"References from shared text", reference_link:"Reference link provenance", missing_tool_argument:"Missing tool argument", capability_claim:"Reported tool limitation", example_citation:"Citation from an example",
+    shared_passage:"Repeated prompt wording", shared_identifier:"References from shared text", newer_record:"Newer record seen earlier", repeated_tool_error:"Repeated tool error", citation_passage:"Wording from another passage", reference_link:"Reference link provenance", answer_field:"Answer from a different field", retrieval_slot:"Empty passage section", sqlite_column:"Unresolved SQLite column", argument_mapping:"Proposed code differs from tool documentation", argument_example:"Tool argument matches an example", missing_tool_argument:"Missing tool argument", tool_argument_bound:"Argument outside declared limit", capability_claim:"Reported tool limitation", example_citation:"Citation from an example",
     duplicate: "Repeated input", dialogue: "Repeated dialogue", equal: "Equal match rates" };
   const step = { baseline_check:"Inspect the unchanged-request trials", source_gap:"Inspect unconfirmed source IDs", routing_repeats:"Check why the same edit gave different results", routing: factor.routing_inputs > 1 ? "See where the source edit mattered" : "Compare the four routing setups", prefill: "Review which edits shifted the first token", variation: "Compare where this edit changed the outcome", order: "Compare the two source orders", replacement: "Compare the two replacement texts", joint_proposal: "Check whether both sources mattered", joint: "Inspect the joint edit",
     flip: "Check which edit flipped the choice", replay: "Compare the original and edited outcomes",
@@ -601,12 +1078,12 @@ function factorRow(factor, featured = false) {
     sandbox_regression: "Check where dispatch missed the expected state",
     score: "Check which alternative gained ground", conflict: "Compare the conflicting declarations",
     duplicate: "Check whether one copy can be removed", dialogue: "Check the repeated message positions",
-    shared_identifier:"Compare the two inputs and the reply", reference_link:"Check the cited destination", missing_tool_argument:"Compare required and proposed arguments", capability_claim:"Compare the reply with the available tool", example_citation:"Locate the cited key in the prompt",
+    tool_choice:"Check the endpoint’s tool selection", tool_error:"Check how the workflow handled the error", shared_passage:"Compare the passage with the reply", shared_identifier:"Compare the two inputs and the reply", newer_record:"Compare the dated records", repeated_tool_error:"Check what changed between attempts", citation_passage:"Compare the cited and matching passages", reference_link:"Check the cited destination", answer_field:"Compare the requested and returned fields", retrieval_slot:"Compare an empty request with a filled one", sqlite_column:"Compare the query with its table definitions", argument_mapping:"Check the documented code for this label", argument_example:"Test the example in the tool definition", missing_tool_argument:"Compare required and proposed arguments", capability_claim:"Compare the reply with the available tool", example_citation:"Locate the cited key in the prompt",
     equal: "Review the equal match rates" };
   const test = factor.signal === "variation" && factor.position_test;
   const isolated = test && test.result.present.changed === 2 && test.result.replaced.compared === 2 && test.result.replaced.changed === 0;
   const headline = isolated ? "Moving this source changed both proposals" : "Review the source-position test";
-  const name = factorName(factor.sources) || (factor.signal === "baseline_check" ? "Unchanged request" : "Configured sources");
+  const name = factorName(factor.sources) || (factor.signal === "tool_error" ? "Tool execution" : factor.signal === "baseline_check" ? "Unchanged request" : "Configured sources");
   const counts = [factor.org, plural(factor.conversations, "identified conversation"), plural(factor.requests, "request"),
     plural(factor.recommendations, "recommendation")].filter(Boolean).join(" · ");
   const disputed = factor.disputed_routing;
@@ -628,7 +1105,7 @@ function factorRow(factor, featured = false) {
   }
   return element("a", {className:"factor-row", href}, element("div", {},
     element("strong", {text:name}), element("span", {className:"row-extra", text:counts})),
-    element("span", {className:["conflict", "source_gap", "duplicate", "dialogue", "example_citation", "capability_claim", "missing_tool_argument", "reference_link", "shared_identifier"].includes(factor.signal) ? "basis" : "basis measured", text:signal}),
+    element("span", {className:["conflict", "source_gap", "tool_error", "duplicate", "dialogue", "example_citation", "capability_claim", "sqlite_column", "argument_mapping", "argument_example", "missing_tool_argument", "reference_link", "shared_identifier", "shared_passage", "retrieval_slot"].includes(factor.signal) ? "basis" : "basis measured", text:signal}),
     element("span", {className:"arrow", "aria-hidden":"true", text:"→"}));
 }
 
@@ -881,20 +1358,21 @@ function prefillFollowup(card) {
   }));
 }
 
-function findingCard(card) {
+function findingCard(card, inlineEvidence = null) {
   const { kind, evidence: { detail } } = card;
   return element("article", { className: "card" },
-    element("div", {}, tag(kind), element("h2", { text: kind === "prefill" ? prefillSummary(card.prefill_counts) : findingTitle(kind, detail) }),
+    element("div", {}, tag(kind), element("h2", { text: kind === "prefill" ? prefillSummary(card.prefill_counts) : recommendationTitle(card) }),
       detail.sandbox_dispatch?.outcome === "matched_without_check" ?
         element("p", {text:"The expected state was reached only when the proposal ran without the dispatch check."}) :
       detail.sandbox_dispatch?.protected ? element("p", {text:"The same proposal changed state without the dispatch check. The check preserved the expected state."}) :
         repeatedRouting(card) ? element("p", {text:routingCoverage(card)}) : kind === "prefill" ? prefillFollowup(card) :
-        element("p", { text:kind === "source_mask" ? maskOutcomeSummary(card.mask_outcomes) : findingDetail(kind, detail) }),
+        element("p", { text:kind === "source_mask" ? maskOutcomeSummary(card.mask_outcomes) : recommendationObservation(card) }),
       element("p", { className: "label", text: plural(card.occurrences, "observation") + " · " + plural(card.traces, "request") }),
-      link("Review recommendation", url({ factor: factorId, recommendation: card.id }), "action"),
+      inlineEvidence || link("Review recommendation", url({ factor: factorId, recommendation: card.id }), "action"),
       card.kind === "conflict" && card.threads > 1 && factorId ? link("Review test coverage across conversations",url({recommendation:card.id,factor:factorId,conflict_coverage:"all"})) : null),
     element("div", { className: "suggestion" }, element("span", { className: "label", text: "Next experiment" }),
-      element("p", { text: card.action.title })));
+      element("p", { text: card.action.title }),
+      (detail.prior_tool_receipt || ["scoped_observation","answer_check"].includes(kind)) && element("p", { text: card.action.next })));
 }
 
 function panel(title, ...children) {
@@ -1050,6 +1528,22 @@ function compareForm(group) {
   return element("details", { className: "panel" }, element("summary", { text: "Compare recurrence" }), form, result);
 }
 
+function catalogOrderEvidence(order) {
+  const arm = (title,tool,pointers,proposal) => ({title,lines:[
+    tool + " in " + order.trials_per_order + " of " + order.trials_per_order + " trials",
+    pointers && pointers.join(" ↔ "), proposal?.outcome_preview || (proposal === null && "Arguments varied across these trials."),
+  ].filter(Boolean)});
+  return A2ContextA2UI.evidenceSections("catalog-order",{
+    title:"Which tool the model proposed",description:order.question_excerpt || "",
+    sections:[
+      ...(order.previous_result ? [{title:"Tool result before this proposal",
+        lines:[order.previous_result.tool,order.previous_result.excerpt,order.previous_result.pointer]}] : []),
+      arm("Original request",order.original,null,order.original_proposal),
+      arm("Exchanged the two competing tools",order.alternative,order.target_pointers,order.edited_proposal),
+      arm("Exchanged two other tools",order.original,order.control_pointers,undefined),
+    ]});
+}
+
 function recommendationContext(kind, detail) {
   if (kind === "candidate") {
     const other = detail.other_edits.map((edit) => element("li", { text: sourceName(edit) + " · " +
@@ -1057,6 +1551,7 @@ function recommendationContext(kind, detail) {
     return element("div", {}, element("p", { text: detail.prefix ? "Both alternatives were scored after this fixed prefix." :
       "Both alternatives were scored at the start of the answer." }),
       detail.prefix ? element("pre", { text: detail.prefix }) : null,
+      detail.pointer ? element("code", { text: candidateLocation(detail) }) : null,
       other.length ? element("h3", { text: "Other edits in this test" }) : null,
       other.length ? element("ul", {}, ...other) : null);
   }
@@ -1069,6 +1564,29 @@ function recommendationContext(kind, detail) {
         " after editing the source. Both scores use the original output prefix." }),
       element("p", { text: "At this token, the largest tested decoder-block swap was at block " +
         point.block + " (" + signed(point.block_delta) + " log probability)." }));
+  }
+  if (kind === "newer_record") return A2ContextA2UI.evidenceSections("newer-record",{title:"Retrieved records",sections:newerRecordSections(detail)});
+  if (kind === "repeated_tool_error") return A2ContextA2UI.evidenceSections("repeated-tool-error",{title:"Tool attempts",sections:repeatedToolErrorSections(detail)});
+  if (kind === "citation_passage") return A2ContextA2UI.evidenceSections("citation-passage",{title:"Where the wording appears",description:detail.claim,sections:citationPassageSections(detail)});
+  if (kind === "missing_quantity") return quantityEvidence(detail.claim);
+  if (kind === "replay" && detail.follow_through) return followThroughEvidence(detail.follow_through);
+  if (kind === "replay" && detail.tool_record_order) return toolOrderEvidence(detail.tool_record_order);
+  if (kind === "replay" && detail.value_edit) return valueEditEvidence(detail.value_edit);
+  if (kind === "replay" && detail.retrieval_expansion) return expansionEvidence(detail.retrieval_expansion);
+  if (kind === "replay" && (detail.passage_order || detail.passage_omission)) return passageEditEvidence(detail);
+  if (kind === "replay" && detail.retrieval_order) return retrievalOrderEvidence(detail.retrieval_order);
+  if (kind === "replay" && detail.catalog_order) return catalogOrderEvidence(detail.catalog_order);
+  if (kind === "replay" && detail.catalog_edit) {
+    const edit = detail.catalog_edit;
+    const proposals = (counts, arm) => arm.completed === 0 ? "No completed trials" :
+      Object.entries(counts).map(([name, n]) => name + " in " + n + " of " + arm.completed + " completed trials").join(", ") ||
+        "No tool proposal in " + plural(arm.completed, "completed trial");
+    return element("section", {className:"replacement"},
+      element("h3", {text:"Sentence removed from " + edit.tool}), element("blockquote", {text:edit.sentence}),
+      element("p", {text:"Original request · " + proposals(edit.original_tools, detail.measurement.baseline)}),
+      element("p", {text:"After removal · " + proposals(edit.edited_tools, detail.measurement.variant)}),
+      element("p", {className:"label", text:edit.pointer + " · UTF-8 bytes " + edit.bytes.start_byte + "–" + edit.bytes.end_byte}),
+      element("p", {text:"These counts measure what the model proposed. Checking whether a proposal answers the question takes a separate execution."}));
   }
   if (kind === "replay" && detail.edit === "joint" && detail.single_edits?.length) {
     return element("div", {},
@@ -1385,16 +1903,272 @@ function conflictTest(card) {
       plan("Compare both edits in one replay",test.sources[0].id,test.sources[1].id));
 }
 
+function quantityEvidence(claim) {
+  return A2ContextA2UI.evidenceSections("received-quantity",{title:"Compare the reply with the returned values",description:claim.question,sections:[
+    {title:"What the assistant said",lines:[claim.reply,"Reported " + claim.operation + " · " + claim.claimed + " " + claim.unit + " · UTF-8 bytes " + claim.bytes.join("–")]},
+    {title:"In the provider request",lines:[claim.tool + " · " + claim.pointer,claim.field + " in record order: " + claim.values.join(", ")]},
+    {title:"What to check",lines:["Check whether these records cover the question and use the same units. The comparison covers the tool message in this request."]},
+  ]});
+}
+
+function toolOrderEvidence(order, checks) {
+  return A2ContextA2UI.evidenceSections("tool-record-order", {
+    title:"What changed the quote?", description:order.question, sections:[
+      ...(checks ? [{title:"Original answers checked against a reference",lines:[
+        checks.different + " differed · " + checks.matched + " matched · " + checks.unreviewed + " unchecked",
+      ]}] : []),
+      {title:"Original tool result",lines:["$" + order.original + " in all " + order.trials + " trials"]},
+      {title:"Same records in reverse order",lines:["$" + order.reversed + " in all " + order.trials + " trials"]},
+      {title:"In the provider request",lines:[order.tool + " returned " + plural(order.records,"record") + ". The captured request contained the same payload at " + order.pointer + "."]},
+      ...(order.field_matches ? [{title:"Where the two prices appear",lines:[
+        ...["original","reversed"].map(arm => "$" + order[arm] + " at " + order.field_matches[arm].pointer
+          + " · UTF-8 bytes " + order.field_matches[arm].bytes.join("–") + " of the received tool result"),
+        "Each amount occurs once as an integer field. Change one field at a time to test its influence.",
+      ]}] : []),
+      ...(order.reference ? [{title:"Reference for this answer",lines:[
+        "$" + order.reference.expected + " at " + order.reference.pointer + " in the received tool result",
+        order.reference.basis,
+      ]}] : []),
+      {title:"What to check",lines:["Compare the quotes with the eligible records. Either quote could be correct."]},
+    ]});
+}
+
+function valueEditEvidence(test) {
+  const location = witness => typeof witness.pointer === "string" ? [witness.pointer || "Entire output"] : [
+    witness.excerpt, "UTF-8 bytes " + witness.bytes.join("–")];
+  return A2ContextA2UI.evidenceSections("value-edit", {
+    title:"How the output followed a source edit",
+    description:"The original value appeared in all " + test.trials + " baseline trials. The new value appeared in all " + test.trials + " edited trials.",
+    sections:[
+      ...(test.appended_record ? [
+        {title:"Record in the captured request",lines:[test.appended_record.original.row, test.pointer + " · " +
+          test.appended_record.original.field + " · UTF-8 bytes " + test.appended_record.original.bytes.join("–")]},
+        {title:"Record added in replay",lines:[test.appended_record.added.row, test.pointer + " · " +
+          test.appended_record.added.field + " · edited UTF-8 bytes " + test.appended_record.added.bytes.join("–")]},
+      ] : [{title:"Captured source",lines:[...(test.document ? [test.document.id + " · UTF-8 bytes " + test.document.bytes.join("–") + " of the retrieved document"] : []),
+        test.excerpt,test.pointer + " · UTF-8 bytes " + test.bytes.join("–")]}]),
+      {title:"Recorded output · " + test.original,lines:location(test.recorded_output)},
+      {title:"Edited output · " + test.replacement,lines:location(test.edited_output)},
+      {title:"What to check",lines:["Check which subject the output describes. The edit measures sensitivity under these replay conditions."]},
+    ]});
+}
+
+function expansionEvidence(test) {
+  function sourceLines(w) {
+    const row = JSON.parse(w.row.slice(w.row.indexOf("{")));
+    const first = Object.entries(row).find(([name,value]) => name !== w.field && typeof value === "string" && /\p{L}/u.test(value));
+    return [
+      ...(first ? [first[0] + ": " + first[1]] : []),
+      w.field + ": " + w.value,
+      "Document " + w.document + " · UTF-8 bytes " + w.bytes.join("–") + " of the returned record",
+    ];
+  }
+  return A2ContextA2UI.evidenceSections("retrieval-expansion", {
+    title:"Which retrieved records were in the provider request?", description:test.question, sections:[
+      {title:"Original answer · " + test.original,lines:[plural(test.included,"record") + " in the prompt. The same reply appeared in all " + test.trials + " original trials.",
+        ...(test.original_matches || []).flatMap(sourceLines)]},
+      {title:"After adding records · " + test.expanded,lines:[plural(test.added,"record") + " appended to the prompt. The same reply appeared in all " + test.trials + " edited trials.",
+        ...test.matches.flatMap(sourceLines)]},
+      {title:"What to check",lines:["Compare the fields and units with the question before changing which rows the application sends."]},
+    ]});
+}
+
+function passageEditEvidence(detail) {
+  const edit = detail.passage_omission || detail.passage_order;
+  const omitted = edit.omitted;
+  const sections = omitted ? [{title:omitted.id,lines:[
+    "Withheld from the edited request", "Original UTF-8 bytes " + omitted.bytes.join("–"),
+    omitted.excerpt + (omitted.truncated ? "…" : ""),
+  ]}] : edit.moved.map(d => ({title:d.id,lines:[
+    `Position ${d.before} → ${d.after}`,
+    `Original UTF-8 bytes ${d.before_bytes.join("–")} · Reordered bytes ${d.after_bytes.join("–")}`,
+  ]}));
+  sections.push({title:"What changed in the request",lines:[omitted
+    ? "Every byte outside the withheld passage stayed the same."
+    : `All ${edit.documents} passages have the same text in both requests. The surrounding message text also matches.`, edit.pointer]});
+  const section = A2ContextA2UI.evidenceSections(omitted ? "passage-omission" : "passage-order",{
+    title:findingTitle("replay",detail),description:edit.question,sections,
+  });
+  const results = element("div",{});
+  if (edit.readout) {
+    for (const [key,label] of [["baseline",omitted ? "All passages" : "Original order"],["variant",omitted ? "Passage withheld" : "Reordered passages"]]) {
+      const arm = detail.measurement[key];
+      const quote = edit.readout[key];
+      results.append(element("h4",{text:label}),
+        element("p",{text:arm.matched + " of " + plural(arm.attempted,"trial") + " matched the captured answer text."}));
+      if (quote) results.append(element("blockquote",{className:"passage-order-quote"},
+        (quote.leading_ellipsis ? "…" : "") + quote.before,element("mark",{text:quote.value}),quote.after + (quote.trailing_ellipsis ? "…" : "")),
+        element("small",{text:"Trial " + quote.trial + " · UTF-8 bytes " + quote.bytes.join("–")}));
+      if (arm.unscored || arm.completed < arm.attempted) results.append(element("p",{text:
+        plural(arm.unscored || 0,"unscored response") + " · " + plural(arm.attempted-arm.completed,"incomplete trial")}));
+    }
+  } else results.append(replayTrials(detail));
+  return element("div",{},section,element("h3",{text:"How the replies compared"}),results,
+    edit.readout && element("details",{},element("summary",{text:"Text match rule"}),element("code",{text:detail.match_rule.pattern})));
+}
+
+function retrievalOrderEvidence(order) {
+  return A2ContextA2UI.evidenceSections("retrieval-order",{
+    title:"The same records in two orders",description:order.question,sections:[
+      {title:"Original order",lines:[order.original + " in all " + order.trials + " trials"]},
+      {title:"Reversed order",lines:[order.reversed + " in all " + order.trials + " trials"]},
+      ...(order.field_matches ? [{title:"Where the numbers appear",lines:[
+        ...[order.field_matches.original,order.field_matches.reversed].map(w => w.value + " · " + w.field + " · " + w.document + " · UTF-8 bytes " + w.bytes.join("–")),
+        "Each number matches a field in a different retrieved record. Testing that field separately can show whether changing it moves the answer.",
+      ]}] : []),
+      {title:"Records as the model received them",lines:order.documents.flatMap(doc => [
+        doc.id + " · " + order.pointer + " · UTF-8 bytes " + doc.bytes.join("–"),
+        doc.excerpt ? doc.excerpt + (doc.truncated ? "…" : "") : "",
+      ]).filter(Boolean)},
+      {title:"What to check",lines:["Compare both answers with the source records. Check whether the question depends on a particular order."]},
+    ]});
+}
+
+function observationValue(record) {
+  return record.value === null ? "no value (null)" : record.value + " " + record.unit;
+}
+
+function observationScope(record) {
+  return Object.entries(record.scope).map(([key,value]) => key + " = " + value).join(" · ");
+}
+
+function answerCheckEvidence(detail) {
+  const location = ({pointer,text_range:{start_byte,end_byte}}) => pointer + " · UTF-8 bytes " + start_byte + "–" + end_byte;
+  const {target,result,reply} = detail;
+  const comparison = A2ContextA2UI.evidenceSections("answer-check", {
+    title:"Application check and reply",
+    sections:[
+      {title:"Application result in the request",lines:[result.value,detail.check_id + " · " + detail.check_version,location(result.fragment)]},
+      {title:"Completed reply",lines:[reply.value,observationScope(reply),reply.value_pointer + " in " + reply.evidence.field,
+        [reply.evidence.span_id,reply.evidence.message_index != null && "message " + reply.evidence.message_index,
+          reply.evidence.part_index != null && "part " + reply.evidence.part_index].filter(Boolean).join(" · ")]},
+      {title:"Requested scope",lines:[observationScope(target),location(target.fragment)]},
+    ]});
+  const raw = element("details",{className:"anchor-ranges"},element("summary",{text:"Captured text"}),
+    element("p",{},element("strong",{text:"Application result"}),element("br",{}),element("code",{text:result.text})),
+    element("p",{},element("strong",{text:"Completed reply"}),element("br",{}),element("code",{text:reply.text})));
+  return element("div",{},comparison,raw);
+}
+
+function scopedObservationEvidence(detail) {
+  const location = entry => {
+    const {pointer,bytes} = entry.location.location;
+    return pointer + " · UTF-8 bytes " + bytes.join("–");
+  };
+  const reply = detail.reply.evidence;
+  const comparison = A2ContextA2UI.evidenceSections("scoped-observation", {
+    title:"What the model received and returned",
+    sections:[
+      {title:"Delivered record",lines:[observationValue(detail.source),detail.source.document,location(detail.source)].filter(Boolean)},
+      {title:"Completed reply",lines:[observationValue(detail.reply),observationScope(detail.reply),
+        [reply.span_id,reply.field,reply.message_index != null && "message " + reply.message_index,
+          reply.part_index != null && "part " + reply.part_index].filter(Boolean).join(" · ")]},
+      {title:"Requested observation",lines:[observationScope(detail.expected),"Display unit · " + detail.expected.unit,location(detail.target)]},
+    ]});
+  const raw = element("details",{className:"anchor-ranges"},element("summary",{text:"Captured text"}),
+    ...[["Request target",detail.target.text],["Delivered record",detail.source.text],["Completed reply",detail.reply.text]]
+      .map(([label,text]) => element("p",{},element("strong",{text:label}),element("br",{}),element("code",{text}))));
+  return element("div",{},comparison,raw);
+}
+
+function answerFieldEvidence(detail, inspectCall) {
+  const cell = detail.cell;
+  const location = (pointer, bytes) => pointer + " · UTF-8 bytes " + bytes.join("–");
+  return A2ContextA2UI.evidenceSections("answer-field", {
+    title:findingTitle("answer_field", detail), description:findingDetail("answer_field", detail), sections:[
+      {title:"What the user asked for",lines:[detail.question, detail.requested + " · " + location(detail.question_pointer, detail.question_bytes)]},
+      {title:"Where the reply occurs",lines:[cell.field + " = " + detail.answer, location(cell.pointer, cell.bytes), ...(cell.document ? ["Retrieved document " + cell.document] : [])],
+        ...(inspectCall && {action:"Inspect model call",onAction:inspectCall})},
+      {title:"Requested field in that record",lines:[detail.requested + " = " + cell.neighbor, location(cell.pointer, cell.neighbor_bytes)]},
+      {title:"What to check",lines:["Does this record meet the conditions in the question? The value beside the match may belong to a different record than the user meant."]},
+    ]});
+}
+
+function retrievalSlotEvidence(detail) {
+  const peer = detail.peer;
+  return A2ContextA2UI.evidenceSections("retrieval-slot",{
+    title:findingTitle("retrieval_slot",detail),description:findingDetail("retrieval_slot",detail),sections:[
+      {title:"Question with an empty section",lines:[detail.question,detail.pointer + " · insertion point at UTF-8 byte " + detail.byte,"Recorded reply: " + detail.reply]},
+      {title:"Same request structure with passages",lines:[...(peer.excerpt ? [peer.excerpt] : []),plural(peer.documents,"retrieved document") + " in " + peer.pointer + " · UTF-8 bytes " + peer.bytes.join("–"),"Trace " + peer.trace + " · model call " + peer.call]},
+      {title:"What to check",lines:["Inspect the retrieval result and the request builder for this question. The counts cover distinct questions in up to 128 recent requests with the same structure."]},
+    ]});
+}
+
+function sqliteColumnEvidence(detail) {
+  const line = i => {
+    const {pointer,text_range} = detail.sources[i].fragment;
+    return detail.tables[i] + " · " + pointer + " · UTF-8 bytes " + text_range.start_byte + "–" + text_range.end_byte;
+  };
+  return A2ContextA2UI.evidenceSections("sqlite-column",{
+    title:findingTitle("sqlite_column",detail),description:findingDetail("sqlite_column",detail),sections:[
+      {title:"Proposed query",lines:[detail.sql,detail.tool + " · " + detail.argument_pointer,detail.decision]},
+      ...(detail.runtime_error ? [{title:"What the tool returned",lines:[
+        detail.runtime_error.message,detail.tool + " · invocation " + detail.runtime_error.invocation,
+        "Execution span " + detail.runtime_error.call + " · " + detail.runtime_error.evidence.field
+      ]}] : []),
+      ...(detail.spelling_alternative ? [{title:"Query with the captured column spelling",lines:[
+        detail.spelling_alternative.query, line(detail.spelling_alternative.source_index),
+        "This query compiled against the captured definitions. Its result on your data is untested."
+      ]}] : []),
+      {title:"Tables declaring the column",lines:detail.declared_in.length ? detail.declared_in.map(line) : ["None in the captured definitions."]},
+      {title:"Tables available to the checker",lines:detail.tables.map((_,i) => line(i))},
+      {title:"What this establishes",lines:[detail.runtime_error ?
+        "The check on the captured schema and the tool execution both named the same column." :
+        "SQLite prepared the statement against an empty copy of the captured schema and reported a column error. Check the tool result for the live database outcome."]},
+    ]});
+}
+
+function argumentMappingEvidence(detail) {
+  const sourceLine = witness => witness.pointer + " · UTF-8 bytes " + witness.bytes.join("–");
+  return A2ContextA2UI.evidenceSections("argument-mapping",{title:findingTitle("argument_mapping",detail),
+    description:findingDetail("argument_mapping",detail),sections:[
+      {title:"User message",lines:[detail.mention.text,sourceLine(detail.mention)]},
+      {title:"Tool definition",lines:[detail.source.text,sourceLine(detail.source)]},
+      {title:"Proposed argument",lines:[detail.argument_pointer + " = " + detail.proposed,detail.decision]},
+    ]});
+}
+
+function argumentExampleEvidence(detail, trace, call) {
+  const status = element("p",{"aria-live":"polite"});
+  const sections = detail.matches.map(match => {
+    const {pointer,text_range:range} = match.request_fragment;
+    return {title:detail.tool + " · " + match.field,lines:[
+      "Proposed value " + JSON.stringify(match.literal), match.argument_pointer,
+      pointer + " · UTF-8 bytes " + range.start_byte + "–" + range.end_byte,
+    ],action:"Download replay plan for " + match.field,onAction:async () => {
+      try {
+        const plan = await api("argument-example-plan",{trace,call,decision:detail.decision,field:match.field});
+        downloadJson("argument-example-plan.json",plan);
+        status.textContent = "Downloaded the captured request and the six-proposal comparison.";
+      } catch (err) {
+        status.textContent = err.message;
+      }
+    }};
+  });
+  const evidence = A2ContextA2UI.evidenceSections("argument-example",{
+    title:findingTitle("argument_example",detail),description:findingDetail("argument_example",detail),sections});
+  return element("div",{className:"canvas-result"},evidence,element("p",{text:
+    "The plan includes the captured request. Running it with your proposal runner takes three original and three edited samples."}),status);
+}
+
 function findingReview(card, occurrences, dispatchSummary) {
   const { trace_id, call_id, detail } = card.evidence;
   byId("title").textContent = detail.joint_pattern ? "Two-source replay" : "Recommendation";
   byId("summary").textContent = detail.joint_pattern ? [card.evidence.thread, detail.model,
     plural(detail.measurement.baseline.attempted, "trial") + " per condition"].filter(Boolean).join(" · ") : card.action.basis;
+  if (card.kind === "answer_field") return answerFieldEvidence(detail);
+  if (card.kind === "scoped_observation") return scopedObservationEvidence(detail);
+  if (card.kind === "answer_check") return answerCheckEvidence(detail);
+  if (card.kind === "newer_record") return A2ContextA2UI.evidenceSections("newer-record",{title:findingTitle(card.kind,detail),sections:newerRecordSections(detail)});
+  if (card.kind === "retrieval_slot") return retrievalSlotEvidence(detail);
+  if (card.kind === "sqlite_column") return sqliteColumnEvidence(detail);
+  if (card.kind === "argument_mapping") return argumentMappingEvidence(detail);
+  if (card.kind === "argument_example") return argumentExampleEvidence(detail,trace_id,call_id);
   if (card.kind === "source_mask") {
     byId("title").textContent = "Tool proposals after masking sources";
     byId("summary").textContent = plural(card.threads, "identified conversation") + " · " + plural(card.traces,"captured request");
     return element("div", {className:"feed"}, link("Back to source factor",url({factor:factorId || detail.factor})),
-      panel(findingTitle(card.kind,detail),
+      panel(recommendationTitle(card),
         element("p", {text:maskOutcomeSummary(card.mask_outcomes)}),
         element("p", {text:"Counts cover decisions with a saved replay in this scope. These tests resume from the same output prefix and use the same model and mask sources."}),
         element("p", {text:card.action.next})),
@@ -1467,6 +2241,11 @@ function findingReview(card, occurrences, dispatchSummary) {
     ["replay","baseline_check"].includes(card.kind) ? link(card.kind === "baseline_check" ? "Inspect unchanged-request trials" : "Open trial comparison", advancedHref({ id: trace_id }, { id: call_id }, { kind:card.kind, detail })) : null);
   return element("div", { className: "feed" },
     link("Back to source factor", url({ factor: factorId || detail.factor })),
+    card.catalog_edit_calls && panel("Across the selected calls", element("p", {text:
+      "A tool was proposed only after the sentence was removed on " + card.catalog_edit_calls.only_after +
+      " of " + plural(card.catalog_edit_calls.complete, "call") + " with complete trials."}),
+      card.catalog_edit_calls.tested > card.catalog_edit_calls.complete && element("p", {text:
+        plural(card.catalog_edit_calls.tested - card.catalog_edit_calls.complete, "call") + " had incomplete trials."})),
     card.kind === "token" ? tokenPath(card) : null, sandboxDispatch(detail.sandbox_dispatch), dispatchCoverage(card,dispatchSummary),
     card.prefix_review ? prefixReview(card.prefix_review) : card.kind === "token" ? element("details", {className:"panel"}, element("summary", {text:"Peak score change and block swap"}),
       recommendationDetail(card.kind, detail, card.action, card.trend)) : recommendationDetail(card.kind, detail, card.action, card.trend, card.conflict_test?.sources.some(s => s.comparisons.length)),
@@ -1751,6 +2530,7 @@ function targetCriterion(expected, rule) {
   const value = expected.kind === "model_output" ? expected.outcome_preview : expected.label + " · " + expected.outcome_preview;
   if (rule.kind === "kind_and_label") return expected.kind + " · " + expected.label + " · Match kind and label";
   if (rule.kind === "outcome_fields") return value + " · Match fields " + rule.pointers.join(", ");
+  if (rule.kind === "text_presence") return value + " · Pattern presence" + (rule.first_words ? " in first " + rule.first_words + " words" : "") + " · " + rule.pattern;
   if (rule.kind === "text_capture") return value + " · Match captured text · " + rule.pattern;
   return value + " · Exact match";
 }
@@ -2072,13 +2852,14 @@ function pendingTokenScores(paths) {
 }
 
 function renderComparison(report) {
-  const labels = {unchanged:"Identical input tokens", changed:"Different input tokens", unrenderable:"Renderer rejected the edited request"};
+  const bytes = report.unit === "utf8_bytes";
+  const labels = {inconclusive:"Render controls were inconclusive",unchanged:bytes ? "Identical rendered text" : "Identical input tokens", changed:bytes ? "Different rendered text" : "Different input tokens", unrenderable:"Renderer rejected the edited request"};
   return element("section", {className:"panel", "aria-label":"Model input rendering"},
     element("h2", {text:report.unchanged ? "Check fields that left the model input unchanged" : "Field removal checks"}),
-    element("p", {text:report.renderer + " · " + plural(report.baseline_tokens,"original input token")}),
+    element("p", {text:report.renderer + " · " + (bytes ? plural(report.baseline_bytes,"rendered byte") : plural(report.baseline_tokens,"original input token"))}),
     ...report.fields.map(field => element("p", {}, element("code", {text:field.pointer}),
       " · " + labels[field.status] + (field.input_tokens == null ? "" : " (" + field.input_tokens + " tokens)"))),
-    report.unchanged ? element("p", {text:"Inspect how your chat template serializes the fields with identical tokens. Each trial removed one field before rendering."}) : null);
+    report.unchanged ? element("p", {text:"Each trial removed one source field. Check how the application passes the field to the renderer."}) : null);
 }
 
 function pendingPreview() {
@@ -2198,7 +2979,7 @@ function pendingPreview() {
     sample),output);
 }
 
-function traceDetail({ trace, findings, activation_reports, received_tool_results = [], prefill_issues = {}, target_checks = {}, prefix_reviews = {} }) {
+function traceDetail({ trace, findings, activation_reports, received_tool_results = [], rendered_tool_results = [], prefill_issues = {}, target_checks = {}, prefix_reviews = {} }) {
   const selectedCall = query.get("call");
   const selectedSpan = query.get("span");
   const spans = new Map((trace.spans || []).map((span) => [span.id, span]));
@@ -2227,8 +3008,9 @@ function traceDetail({ trace, findings, activation_reports, received_tool_result
 
   byId("title").textContent = "Trace";
   const thread = JSON.stringify([trace.source, trace.organization_id, trace.user_id, trace.conversation_id]);
+  const spanConversation = trace.span_conversations?.[span?.id || call?.id];
   byId("summary").replaceChildren(trace.id, ...(trace.conversation_id ?
-    [" · ", link(trace.conversation_id, url({ view: "threads", thread, ...(call && {focus_trace:trace.id,focus_call:call.id}) }))] : []));
+    [" · ", link(trace.conversation_id, url({ view: "threads", thread, ...(call && {focus_trace:trace.id,focus_call:call.id}) }))] : spanConversation ? [" · Conversation " + spanConversation] : []));
   const matching = findings.filter((item) => item.call_id === call?.id);
   const focus = matching.find((item) => item.group === query.get("finding"));
   const detailItems = focus ? [focus, ...matching.filter((item) => item !== focus)] : matching;
@@ -2263,6 +3045,9 @@ function traceDetail({ trace, findings, activation_reports, received_tool_result
     unavailable ? element("p", { className: "label", text: plural(unavailable, "input") + " missing or redacted" }) : null,
     call && prefill_issues[call.id] ? element("p", { text: "Unverified first-token report · " + prefill_issues[call.id] }) : null,
     toolInputs.length ? element("details",{},element("summary",{text:"Tool results in this request (" + toolInputs.length + ")"}),...toolInputs) : null,
+    rendered_tool_results.length ? element("details",{},element("summary",{text:"Tool results in chat text (" + rendered_tool_results.length + ")"}),
+      ...renderedToolSections(rendered_tool_results).map(section => element("section",{},element("h3",{text:section.title}),
+        ...section.lines.map(text => element("p",{className:"label",text}))))): null,
     ...inputs,
     ...(call?.decisions || []).map((decision) => element("details", {},
       element("summary", { text: decision.label }), element("pre", { text: JSON.stringify(decision.outcome, null, 2) }))),
@@ -2273,6 +3058,12 @@ function traceDetail({ trace, findings, activation_reports, received_tool_result
       entry ? (entry.turn_id ? "Turn " + entry.turn_id : "Captured call") : "Parent span",
       url({ view, trace: trace.id, ...(entry ? { call: entry.id } : { span: row.id }) }), entry?.id === initial || row.id === initial))),
   element("div", { className: "feed" }, ...(prefix_reviews[call?.id] || []).map(review => prefixReview(review)), ...(target_checks[call?.id] || []).map(check => declaredTarget(check)), ...evidence, focus ? compareForm(focus.group) : null, detail));
+}
+
+function missingReplyGuidance(coverage) {
+  if (!coverage.with_request || coverage.with_request_and_output !== 0) return null;
+  return panel("The replies are missing", element("p",{text:plural(coverage.with_request,"captured model request") +
+    ". To check the answers, export the assistant’s completed text or tool proposal on the model span. For streaming, record the assembled response."}));
 }
 
 function receiverSetup(health) {
@@ -2331,9 +3122,14 @@ async function render(refresh = false) {
         const dispatch = card.evidence.detail.sandbox_dispatch;
         const dispatchSummary = !traceId && dispatch ? await api("dispatch-summary",{...filters,
           factor:card.evidence.detail.factor,design:dispatch.design}) : null;
-        body = findingReview(card,occurrences,dispatchSummary?.rows);
+        if (["shared_passage","missing_quantity","tool_error","repeated_tool_error","newer_record","answer_field","retrieval_slot"].includes(card.kind) || card.evidence.detail.tool_record_order || card.evidence.detail.retrieval_expansion || card.evidence.detail.passage_order || card.evidence.detail.passage_omission) {
+          const [impact,partners] = await Promise.all([api("impact",scope),api("chat-config")]);
+          body = investigationCanvas(impact,cards,partners.models,card);
+        } else {
+          body = findingReview(card,occurrences,dispatchSummary?.rows);
+        }
         if (dispatchSelection) body.prepend(link("Back to dispatch outcomes",url({recommendation:recommendationId,factor:factorId,...dispatchSelection})));
-        if (threadId || cards.rows[0].evidence.thread_key) {
+        if (card.kind !== "shared_passage" && (threadId || cards.rows[0].evidence.thread_key)) {
           const key = threadId || cards.rows[0].evidence.thread_key;
           const conversationLink = link(threadId ? "Back to conversation" : "See this call in its conversation",
             url({view:"threads",thread:key,focus_trace:cards.rows[0].evidence.trace_id,focus_call:cards.rows[0].evidence.call_id}));
@@ -2456,11 +3252,11 @@ async function render(refresh = false) {
         test ? link("Review the source-position test", positionLink(factorId, test), "action") : null,
         variations.rows.length ? link("Compare where the edit mattered", url({ factor: factorId, variation: 1 }), "action") : null,
         orders.rows.length ? link("Compare the two source orders", url({ factor: factorId, order: 1 }), "action") : null,
-        ...data.rows.map(findingCard), !data.rows.length ? element("p", { className: "empty", text: "No evidence in this scope." }) : null);
+        ...data.rows.map(card => findingCard(card)), !data.rows.length ? element("p", { className: "empty", text: "No evidence in this scope." }) : null);
       pagination(data.next_offset, { factor: factorId });
     } else if (query.has("cards")) {
       const data = await api("findings", {...scope,offset:pageOffset});
-      body = element("div",{className:"feed"},link("Back to recommendations",url({})), ...data.rows.map(findingCard));
+      body = element("div",{className:"feed"},link("Back to recommendations",url({})), ...data.rows.map(card => findingCard(card)));
       pagination(data.next_offset,{cards:1});
     } else if (!query.has("explore") && !pageOffset && location.hash !== "#proposal-coverage") {
       const readScope = scope;
@@ -2472,11 +3268,12 @@ async function render(refresh = false) {
         const health = await api("health", scope);
         if (scope !== readScope) return;
         const {traces, inference_spans: calls} = health.coverage;
+        guidance = missingReplyGuidance(health.coverage);
         if (!calls && impact.captured_conversations) {
           guidance = panel("Captured activity",
             element("p", {text:plural(impact.captured_conversations, "conversation") +
               " with recorded spans. Recommendations appear when supported inference evidence arrives."}));
-        } else if (unfiltered) {
+        } else if (!guidance && unfiltered) {
           const {heading,next,exporter,counts} = receiverSetup(health);
           guidance = element("section",{className:"panel","aria-label":"Receiver setup"},
             element("h2",{text:heading}),
@@ -2495,14 +3292,17 @@ async function render(refresh = false) {
       byId("content").dataset.signature = signature;
       const existing = byId("content").querySelector(".canvas-home");
       if (existing) {
-        existing.updateEvidence(impact, cards);
+        existing.updateEvidence(impact, cards, guidance);
         existing.nextElementSibling?.remove();
-        if (guidance) existing.after(guidance);
+        if (guidance && !existing.classList.contains("ambient-home")) existing.after(guidance);
         return;
       }
-      const partners = await api("chat-config");
+      // Saved findings are useful even when the optional analyst cannot connect.
+      const partners = await api("chat-config").catch(() => ({models:[]}));
       if (scope !== readScope) return;
-      body = element("div",{className:"interview-page"},investigationCanvas(impact, cards, partners.models),guidance);
+      const useAnalyst = partners.ambient && Object.keys(scope).every(key => key === "workflow" || !scope[key]);
+      body = useAnalyst ? element("div",{className:"interview-page"},ambientCanvas(scope.workflow, cards, guidance))
+        : element("div",{className:"interview-page"},investigationCanvas(impact, cards, partners.models),guidance);
     } else {
       const [impact, factors, screens, targets, prefixes] = await Promise.all([api("impact", scope), api("factors", { ...scope, offset: pageOffset }),
         pageOffset ? Promise.resolve({rows:[]}) : api("screened-pairs", scope),
@@ -2578,6 +3378,7 @@ function renderCoverage(health) {
     coverage.with_inputs + "/" + coverage.inference_spans + " inference spans with inputs",
     coverage.with_rules + "/" + coverage.inference_spans + " with declared rules",
     coverage.with_request + "/" + coverage.inference_spans + " with replayable request captured",
+    coverage.with_request_and_output + "/" + coverage.with_request + " captured requests with a recorded answer or tool proposal",
     health.queue_drops ? plural(health.queue_drops, "queue drop") : null,
   ].filter(Boolean).join(" · ");
   if (coverage.traces) byId("status").append(" · ",link("Threads",url({view:"threads"})));

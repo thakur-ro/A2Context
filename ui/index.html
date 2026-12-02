@@ -342,14 +342,18 @@
             <option value="exact">Exact decision</option>
             <option value="kind_and_label">Decision kind and label</option>
             <option value="outcome_fields">Selected JSON fields</option>
+            <option value="text_presence">Presence of a text pattern</option>
             <option value="text_capture">Value captured from text</option>
           </select>
         </label>
         <label id="replay-match-fields" class="form-field" hidden>Outcome JSON Pointers, one per line
           <textarea id="replay-match-pointers" rows="2" placeholder="/sku"></textarea>
         </label>
-        <label id="replay-match-text" class="form-field" hidden>Regular expression with one capture group
+        <label id="replay-match-text" class="form-field" hidden><span id="replay-pattern-label">Regular expression with one capture group</span>
           <input id="replay-match-pattern" placeholder="([0-9]+) units">
+        </label>
+        <label id="replay-match-window" class="form-field" hidden>First words to search (optional)
+          <input id="replay-match-word-count" type="number" min="1" step="1" placeholder="Whole reply">
         </label>
         <div class="toolbar">
           <label>Case ID <input id="replay-case-id" required></label>

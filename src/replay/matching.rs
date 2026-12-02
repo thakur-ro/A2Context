@@ -10,11 +10,17 @@ pub enum MatchRule {
     #[default]
     Exact,
     KindAndLabel,
+    ToolCount,
     OutcomeFields {
         pointers: Vec<String>,
     },
     TextCapture {
         pattern: String,
+    },
+    TextPresence {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_words: Option<usize>,
     },
 }
 
@@ -40,9 +46,14 @@ pub(super) struct Matcher<'a> {
 enum Comparison<'a> {
     Exact,
     KindAndLabel,
+    ToolCount(usize),
     OutcomeFields {
         pointers: &'a [String],
         expected: Vec<Value>,
+    },
+    TextPresence {
+        predicate: Presence,
+        expected: bool,
     },
     TextCapture {
         regex: Regex,
@@ -53,9 +64,44 @@ enum Comparison<'a> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum Projection<'a> {
     Label,
+    Count(usize),
     Exact(&'a Value),
     Fields(Vec<Value>),
     Capture(&'a str),
+    Presence(bool),
+}
+
+struct Presence {
+    regex: Regex,
+    first_words: Option<usize>,
+}
+
+impl Presence {
+    fn new(pattern: &str, first_words: Option<usize>) -> Result<Self, String> {
+        if first_words == Some(0) {
+            return Err("text_presence requires a positive first_words limit".into());
+        }
+        let regex =
+            Regex::new(pattern).map_err(|e| format!("invalid text_presence pattern: {e}"))?;
+        if regex.is_match("") {
+            return Err("text_presence pattern must require text".into());
+        }
+        Ok(Self { regex, first_words })
+    }
+
+    fn measure(&self, outcome: &Value) -> Option<bool> {
+        let text = outcome.as_str()?;
+        Some(match self.first_words {
+            Some(n) => self.regex.is_match(
+                &text
+                    .split_whitespace()
+                    .take(n)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            None => self.regex.is_match(text),
+        })
+    }
 }
 
 impl<'a> Matcher<'a> {
@@ -63,6 +109,11 @@ impl<'a> Matcher<'a> {
         let comparison = match rule {
             MatchRule::Exact => Comparison::Exact,
             MatchRule::KindAndLabel => Comparison::KindAndLabel,
+            MatchRule::ToolCount => Comparison::ToolCount(
+                reference
+                    .tool_count()
+                    .ok_or("tool_count requires a completed chat choice")?,
+            ),
             MatchRule::OutcomeFields { pointers } => {
                 let mut seen = BTreeSet::new();
                 if pointers.is_empty()
@@ -87,6 +138,19 @@ impl<'a> Matcher<'a> {
                     .collect::<Result<_, _>>()?;
                 Comparison::OutcomeFields { pointers, expected }
             }
+            MatchRule::TextPresence {
+                pattern,
+                first_words,
+            } => {
+                let predicate = Presence::new(pattern, *first_words)?;
+                let expected = predicate
+                    .measure(&reference.outcome)
+                    .ok_or("text_presence requires a recorded text outcome")?;
+                Comparison::TextPresence {
+                    predicate,
+                    expected,
+                }
+            }
             MatchRule::TextCapture { pattern } => {
                 let regex = Regex::new(pattern)
                     .map_err(|error| format!("invalid text_capture pattern: {error}"))?;
@@ -105,12 +169,19 @@ impl<'a> Matcher<'a> {
     }
 
     pub(super) fn compare(&self, choice: &Choice) -> Option<bool> {
+        if let Comparison::ToolCount(expected) = self.comparison {
+            return Some(choice.tool_count()? == expected);
+        }
+        if choice.kind == "tool_calls" {
+            choice.tool_count()?;
+        }
         if choice.kind != self.reference.kind || choice.label != self.reference.label {
             return Some(false);
         }
         match &self.comparison {
             Comparison::Exact => Some(choice.outcome == self.reference.outcome),
             Comparison::KindAndLabel => Some(true),
+            Comparison::ToolCount(_) => unreachable!(),
             Comparison::OutcomeFields { pointers, expected } => {
                 let outcome = structured_outcome(&choice.outcome)?;
                 let mut matches = true;
@@ -119,6 +190,10 @@ impl<'a> Matcher<'a> {
                 }
                 Some(matches)
             }
+            Comparison::TextPresence {
+                predicate,
+                expected,
+            } => Some(predicate.measure(&choice.outcome)? == *expected),
             Comparison::TextCapture { regex, expected } => {
                 Some(unique_capture(regex, choice.outcome.as_str()?)? == *expected)
             }
@@ -126,6 +201,12 @@ impl<'a> Matcher<'a> {
     }
 
     pub(super) fn project<'choice>(&self, choice: &'choice Choice) -> Option<Projection<'choice>> {
+        if matches!(self.comparison, Comparison::ToolCount(_)) {
+            return choice.tool_count().map(Projection::Count);
+        }
+        if choice.kind == "tool_calls" {
+            choice.tool_count()?;
+        }
         let same_label = choice.kind == self.reference.kind && choice.label == self.reference.label;
         match &self.comparison {
             Comparison::Exact => Some(Projection::Exact(&choice.outcome)),
@@ -135,6 +216,9 @@ impl<'a> Matcher<'a> {
                     .iter()
                     .map(|pointer| outcome.pointer(pointer).cloned());
                 Some(Projection::Fields(fields.collect::<Option<_>>()?))
+            }
+            Comparison::TextPresence { predicate, .. } if same_label => {
+                Some(Projection::Presence(predicate.measure(&choice.outcome)?))
             }
             Comparison::TextCapture { regex, .. } if same_label => Some(Projection::Capture(
                 unique_capture(regex, choice.outcome.as_str()?)?,
@@ -152,7 +236,7 @@ pub(crate) fn valid_pointer(pointer: &str) -> bool {
             .all(|suffix| suffix.starts_with(['0', '1']))
 }
 
-fn structured_outcome(value: &Value) -> Option<Cow<'_, Value>> {
+pub(super) fn structured_outcome(value: &Value) -> Option<Cow<'_, Value>> {
     if value.is_object() || value.is_array() {
         return Some(Cow::Borrowed(value));
     }

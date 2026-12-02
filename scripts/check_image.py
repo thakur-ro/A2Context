@@ -32,7 +32,7 @@ def probe(phase):
     assert health["accepted_batches"] == (0 if phase == "reopen" else 2), health
     assert health["queue_drops"] == health["rejected_batches"] == 0, health
     assert health["coverage"] == {"traces": 1, "inference_spans": 1, "with_inputs": int(captured),
-                                  "with_request": 0, "with_rules": int(captured)}, health
+                                  "with_request": 0, "with_rules": int(captured), "with_request_and_output": 0}, health
     if captured:
         card, = get(BASE, "findings", kind="conflict")["rows"]
         assert card["evidence"]["trace_id"] == "otlp:" + batch["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"]

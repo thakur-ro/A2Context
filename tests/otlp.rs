@@ -1,8 +1,193 @@
-use a2context::{inspect, otlp, Availability};
+use a2context::{
+    document_handoffs::request::{received_instruction_messages, received_user_messages, Location},
+    inspect, otlp, Availability, Evidence, RecordedRequest,
+};
 use serde_json::{json, Value};
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("../fixtures/otlp.json")).unwrap()
+}
+
+#[test]
+fn links_user_coordinates_only_after_exact_matching_in_the_provider_body() {
+    let mut run = otlp::import(&fixture()).unwrap().remove(0);
+    let call = &mut run.calls[0];
+    let context = call
+        .context
+        .iter_mut()
+        .find(|item| item.role.as_deref() == Some("user"))
+        .unwrap();
+    context.text = Some("café".into());
+    context.evidence.message_index = Some(0);
+    call.recorded_request = Some(RecordedRequest {
+        body: r#"{"messages":[{"role":"user","content":"caf\u00e9"}]}"#.into(),
+        evidence: Evidence {
+            span_id: call.span_id.clone(),
+            field: "a2context.request.body".into(),
+            message_index: None,
+            part_index: None,
+        },
+    });
+    let [message] = &received_user_messages(call)[..] else {
+        panic!("expected a unique request message");
+    };
+    assert_eq!(
+        message.location,
+        Location::Unique {
+            pointer: "/messages/0/content".into(),
+            bytes: [0, 5],
+        }
+    );
+    for ambiguous in [
+        r#"{"messages":[{"role":"tool","content":"café"}]}"#,
+        r#"{"messages":[{"role":"user","content":"changed"}]}"#,
+        r#"{"messages":[{"role":"tool","role":"user","content":"café"}]}"#,
+        r#"{"messages":[],"messages":[{"role":"user","content":"café"}]}"#,
+    ] {
+        call.recorded_request.as_mut().unwrap().body = ambiguous.into();
+        assert!(received_user_messages(call).is_empty());
+    }
+}
+
+#[test]
+fn links_user_text_parts_without_linking_other_parts_or_roles() {
+    let mut run = otlp::import(&fixture()).unwrap().remove(0);
+    let call = &mut run.calls[0];
+    let context = call
+        .context
+        .iter_mut()
+        .find(|item| item.role.as_deref() == Some("user"))
+        .unwrap();
+    context.text = Some(r#"{"type":"text","text":"café"}"#.into());
+    context.evidence.message_index = Some(0);
+    context.evidence.part_index = Some(1);
+    call.recorded_request = Some(RecordedRequest {
+        body: r#"{"messages":[{"role":"user","content":[{"type":"image_url"},{"type":"text","text":"caf\u00e9"}]}]}"#.into(),
+        evidence: Evidence {
+            span_id: call.span_id.clone(),
+            field: "a2context.request.body".into(),
+            message_index: None,
+            part_index: None,
+        },
+    });
+    let [message] = &received_user_messages(call)[..] else {
+        panic!("expected one matched text part");
+    };
+    assert_eq!(message.text.as_deref(), Some("café"));
+    assert_eq!(
+        message.location,
+        Location::Unique {
+            pointer: "/messages/0/content/1/text".into(),
+            bytes: [0, 5],
+        }
+    );
+    for unmatched in [
+        r#"{"messages":[{"role":"tool","content":[{},{"type":"text","text":"café"}]}]}"#,
+        r#"{"messages":[{"role":"user","content":[{"type":"text","text":"café"},{"type":"text","text":"other"}]}]}"#,
+        r#"{"messages":[{"role":"user","content":[{},{"type":"tool_result","text":"café"}]}]}"#,
+        r#"{"messages":[{"role":"user","content":[{},{"type":"text","text":"other","text":"café"}]}]}"#,
+    ] {
+        call.recorded_request.as_mut().unwrap().body = unmatched.into();
+        assert!(received_user_messages(call).is_empty());
+    }
+}
+
+#[test]
+fn links_instruction_text_only_to_the_matching_provider_role() {
+    let mut run = otlp::import(&fixture()).unwrap().remove(0);
+    let call = &mut run.calls[0];
+    call.context
+        .retain(|item| item.role.as_deref() == Some("user"));
+    let context = &mut call.context[0];
+    context.role = Some("developer".into());
+    context.text = Some(r#"{"type":"text","text":"café interdit"}"#.into());
+    context.evidence.message_index = Some(0);
+    context.evidence.part_index = Some(0);
+    call.recorded_request = Some(RecordedRequest {
+        body: r#"{"messages":[{"role":"developer","content":[{"type":"text","text":"caf\u00e9 interdit"}]}]}"#.into(),
+        evidence: Evidence {
+            span_id: call.span_id.clone(),
+            field: "a2context.request.body".into(),
+            message_index: None,
+            part_index: None,
+        },
+    });
+    let [instruction] = &received_instruction_messages(call)[..] else {
+        panic!("expected exact instructions");
+    };
+    assert_eq!(instruction.text.as_deref(), Some("café interdit"));
+    assert_eq!(
+        instruction.location,
+        Location::Unique {
+            pointer: "/messages/0/content/0/text".into(),
+            bytes: [0, "café interdit".len()],
+        }
+    );
+    assert!(received_user_messages(call).is_empty());
+    let request = call.recorded_request.as_mut().unwrap();
+    request.body = request.body.replace("developer", "system");
+    assert!(received_instruction_messages(call).is_empty());
+}
+
+#[test]
+fn links_responses_input_without_confusing_tool_items_with_messages() {
+    let mut run = otlp::import(&fixture()).unwrap().remove(0);
+    let call = &mut run.calls[0];
+    let item = call
+        .context
+        .iter_mut()
+        .find(|item| item.role.as_deref() == Some("user"))
+        .unwrap();
+    item.text = Some("café".into());
+    item.evidence.message_index = Some(1);
+    item.evidence.part_index = Some(0);
+    call.recorded_request = Some(RecordedRequest {
+        body: r#"{"input":[{"type":"function_call_output","call_id":"test","output":"noise"},{"type":"message","role":"user","content":[{"type":"input_text","text":"caf\u00e9"}]}]}"#.into(),
+        evidence: Evidence {
+            span_id: call.span_id.clone(),
+            field: "a2context.request.body".into(),
+            message_index: None,
+            part_index: None,
+        },
+    });
+    let [message] = &received_user_messages(call)[..] else {
+        panic!("expected the user text after a tool item");
+    };
+    assert_eq!(message.text.as_deref(), Some("café"));
+    assert_eq!(
+        message.location,
+        Location::Unique {
+            pointer: "/input/1/content/0/text".into(),
+            bytes: [0, 5],
+        }
+    );
+
+    for unrelated in [
+        r#"{"input":[{}, {"type":"function_call_output","role":"user","content":"café"}]}"#,
+        r#"{"input":[{"role":"user","content":"café"}, {"role":"assistant","content":"café"}]}"#,
+        r#"{"messages":[],"input":[{}, {"role":"user","content":"café"}]}"#,
+        r#"{"input":"café"}"#,
+    ] {
+        call.recorded_request.as_mut().unwrap().body = unrelated.into();
+        assert!(received_user_messages(call).is_empty());
+    }
+    call.context
+        .iter_mut()
+        .find(|item| item.role.as_deref() == Some("user"))
+        .unwrap()
+        .evidence
+        .message_index = Some(0);
+    let [message] = &received_user_messages(call)[..] else {
+        panic!("expected the first user item to match a shorthand input");
+    };
+    assert_eq!(
+        message.location,
+        Location::Unique {
+            pointer: "/input".into(),
+            bytes: [0, 5]
+        }
+    );
+    assert!(received_instruction_messages(call).is_empty());
 }
 
 #[test]
@@ -98,6 +283,35 @@ fn imports_genai_spans_and_links_tool_evidence_in_recorded_order() {
         trace.calls[2].decisions[0].outcome,
         json!("That item is available.")
     );
+}
+
+#[test]
+fn links_named_tool_spans_without_a_separate_operation_attribute() {
+    let mut document = fixture();
+    let tool = &mut document["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
+    tool["name"] = json!("execute_tool look_up_inventory");
+    tool["status"] = json!({"code":2});
+    tool["attributes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|attribute| attribute["key"] != "gen_ai.operation.name");
+
+    let runs = otlp::import(&document).unwrap();
+    let execution = &runs[0].calls[1];
+    assert_eq!(execution.id, "0000000000000003");
+    assert!(execution.tool_error.is_some());
+    assert_eq!(
+        inspect(&runs).unwrap().tool_links[0].result_call_id,
+        execution.id
+    );
+
+    document["resourceSpans"][0]["scopeSpans"][0]["spans"][1]["name"] =
+        json!("execute_tool different_tool");
+    let runs = otlp::import(&document).unwrap();
+    assert!(runs[0]
+        .calls
+        .iter()
+        .all(|call| call.id != "0000000000000003"));
 }
 
 #[test]

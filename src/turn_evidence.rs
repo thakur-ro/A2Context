@@ -236,6 +236,9 @@ pub fn query<'a>(
             Err(issue) => json!({"status":"unverified","issue":issue}),
         };
     }
+    if let Some(retrieval) = retrieval {
+        result["reported_retrieval_count"] = json!(retrieval.reported_count);
+    }
     if !candidate_summary.is_empty() {
         result["candidate_probes"] = json!(candidate_summary);
     }

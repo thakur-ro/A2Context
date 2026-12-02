@@ -246,7 +246,7 @@ function showReplayEdit(container, change) {
     container.append(node("p", "Removed this JSON value", "muted"));
   } else {
     const label = {
-      replace_json: "Replacement JSON", replace_text_fragment: "Replacement for text fragment",
+      swap_tool_definitions: "Swapped with the tool at", replace_json: "Replacement JSON", replace_text_fragment: "Replacement for text fragment",
     }[change.operation] || "Replacement text";
     container.append(node("p", label, "muted"), node("pre", change.replacement || "(empty text)"));
   }
@@ -803,6 +803,7 @@ function replayMatchLabel(rule) {
   switch (rule?.kind) {
     case "kind_and_label": return "Decision kind and label";
     case "outcome_fields": return "Outcome fields " + rule.pointers.join(", ");
+    case "text_presence": return "Pattern presence" + (rule.first_words ? " in first " + rule.first_words + " words" : "") + " · " + rule.pattern;
     case "text_capture": return "Text capture " + rule.pattern;
     default: return "Exact decision";
   }
@@ -953,7 +954,7 @@ function appendContextReplayResults(container, replay, summary = contextReplaySt
     if (!details.open || details.childElementCount > 1) return;
     for (const { group, effect } of replay.effects) {
       const operation = group.pair ? "Pair test" :
-        { remove_json: "Remove JSON", replace_json: "Replace JSON", replace_text_fragment: "Replace text fragment" }[group.operation]
+        { swap_tool_definitions: "Swap tool positions", remove_json: "Remove JSON", replace_json: "Replace JSON", replace_text_fragment: "Replace text fragment" }[group.operation]
         || "Replace text";
       const change = effect.difference_pp === null ? "Effect unavailable" : effectText(effect.difference_pp);
       const result = node("div", undefined, "context-replay-result");

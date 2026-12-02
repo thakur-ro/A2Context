@@ -53,8 +53,10 @@ function renderRetrieval(outcome, run, call) {
   const { label, documents } = call.retrieval;
   outcome.append(node("div", "Retrieval", "eyebrow"), node("h1", label));
   if (call.ended_at) outcome.append(node("small", "Finished " + call.ended_at, "anchor"));
+  const reported = call.retrieval.reported_count;
+  if (reported) outcome.append(node("p", "The retriever reported " + countLabel(reported.value, "document") + ".", "muted"));
   if (!documents.length) {
-    outcome.append(node("p", "No retrieved documents captured", "muted"));
+    if (reported?.value !== 0) outcome.append(node("p", "Document details were unavailable.", "muted"));
     return;
   }
   outcome.append(node("h2", countLabel(documents.length, "retrieved document")));

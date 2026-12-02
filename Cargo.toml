@@ -24,6 +24,11 @@ include = [
     "/examples/preflight-returns.json",
     "/examples/preflight-returns-langsmith.json",
     "/examples/chat-partner/serve.py",
+    "/integrations/ambient/Dockerfile",
+    "/integrations/ambient/pyproject.toml",
+    "/integrations/ambient/src/a2context_ambient/*.py",
+    "/examples/runners/ollama_render.py",
+    "/examples/runners/chat_completion.py",
     "/examples/exchange-approval/demo.py",
     "/examples/exchange-approval/first_span.py",
     "/examples/exchange-approval/fixture-trials.json",
@@ -32,6 +37,7 @@ include = [
     "/examples/exchange-approval/exchange.otlp.json",
     "/schema/**",
     "/scripts/check_browser.py",
+    "/scripts/check_ambient_image.py",
     "/scripts/check_doc_links.py",
     "/scripts/check_image.py",
     "/scripts/check_sidecar.py",
@@ -77,4 +83,4 @@ tempfile = "3"
 tiny_http = "0.12"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt"] }
-rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks", "limits"] }

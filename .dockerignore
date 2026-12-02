@@ -1,5 +1,6 @@
 **
 !Dockerfile
+!LICENSE
 !Cargo.toml
 !Cargo.lock
 !src/
@@ -15,6 +16,12 @@
 !examples/exchange-approval/
 !examples/exchange-approval/pending.json
 !examples/exchange-approval/exchange.otlp.json
+!integrations/
+!integrations/ambient/
+!integrations/ambient/Dockerfile
+!integrations/ambient/src/
+!integrations/ambient/src/a2context_ambient/
+!integrations/ambient/src/a2context_ambient/*.py
 **/node_modules/
 **/__pycache__/
 **/.DS_Store

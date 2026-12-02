@@ -23,6 +23,14 @@ const USAGE: &str = "Usage:
   a2context replay <evidence.json> <case.json> <report.json> -- <runner> [args...]
   a2context run-position-plan <plan.json> <runner-id> <trials.json> -- <runner> [args...]
   a2context plan-replay <evidence.json> <case.json> <plan.json>
+  a2context record-quote-reference <sidecar.db> < reference.json
+  a2context inspect-received-quantities <evidence.json>
+  a2context review-catalog-order <sidecar.db> <workflow> <runner-id> <max-proposals> [--follow] -- <runner> [args...]
+  a2context review-follow-through <sidecar.db> <workflow> <runner-id> <max-proposals> [--follow] -- <runner> [args...]
+  a2context review-tool-order <sidecar.db> <workflow> <runner-id> <max-proposals> [--follow] -- <runner> [args...]
+  a2context review-retrieval-expansion <sidecar.db> <workflow> <runner-id> <max-proposals> [--follow] -- <runner> [args...]
+  a2context review-retrieval-order <sidecar.db> <workflow> <runner-id> <max-proposals> [--follow] -- <runner> [args...]
+  a2context catalog-edit-plans <evidence.json>
   a2context score-replay <evidence.json> <case.json> <trials.json> <report.json>
   a2context rescore-replay <evidence.json> <report.json> <match-rule.json> <new-id> <output.json>
   a2context validate <evidence.json> [...]
@@ -30,6 +38,8 @@ const USAGE: &str = "Usage:
   a2context inspect-pending <input.json|->
   a2context screen-context <request.json> <selection.json|-> <report.json> [-- <scorer> [args...]]
   a2context screen-recorded-context <evidence.json> <run-id> <call-id> <selection.json|-> <output.json> [-- <scorer> [args...]]
+  a2context review-render-text <db> <workflow> <runner-id> <budget> -- <renderer> [args...]
+  a2context probe-render-text <request.json> <auto|selection.json> <preview.json> -- <renderer> [args...]
   a2context probe-render <request.json> <pointers.json> <preview.json> -- <renderer> [args...]
   a2context probe-prefill <request.json> <edits.json> <preview.json> -- <scorer> [args...]
   a2context test-routing <scored-request.json> <design.json> <runner-id> <preview.json> -- <runner> [args...]
@@ -93,6 +103,55 @@ fn run(args: Vec<String>) -> Result<()> {
             write_new(output, &serde_json::to_vec_pretty(&runs)?)?;
             println!("Imported {} {format} traces to {output}.", runs.len());
         }
+        ["review-render-text", args @ ..] => {
+            sidecar::review_retrieval_order(args, sidecar::Review::RenderText)?
+        }
+        ["review-retrieval-expansion", args @ ..] => {
+            sidecar::review_retrieval_order(args, sidecar::Review::Expansion)?
+        }
+        ["review-retrieval-order", args @ ..] => {
+            sidecar::review_retrieval_order(args, sidecar::Review::RetrievedOrder)?
+        }
+        ["inspect-received-quantities", input] => {
+            let runs = read_runs(&[input])?;
+            validate_loaded_runs(&runs)?;
+            for run in runs {
+                for call in run
+                    .calls
+                    .iter()
+                    .filter(|c| c.decisions.iter().any(|d| d.kind == "model_output"))
+                {
+                    println!(
+                        "{}",
+                        serde_json::json!({"trace":run.id,"call":call.id,"assessment":replay::received_quantity::assess(call)})
+                    );
+                }
+            }
+        }
+        ["record-quote-reference", db] => sidecar::record_quote_reference(db)?,
+        ["review-catalog-order", args @ ..] => {
+            sidecar::review_retrieval_order(args, sidecar::Review::CatalogOrder)?
+        }
+        ["review-follow-through", args @ ..] => {
+            sidecar::review_retrieval_order(args, sidecar::Review::FollowThrough)?
+        }
+        ["review-tool-order", args @ ..] => {
+            sidecar::review_retrieval_order(args, sidecar::Review::ToolOrder)?
+        }
+        ["catalog-edit-plans", input] => {
+            use std::io::Write;
+            let runs = read_runs(&[input])?;
+            inspect(&runs)?;
+            let mut output = std::io::stdout().lock();
+            for run in &runs {
+                for call in &run.calls {
+                    if let Some(plan) = replay::catalog::plan(run, &call.id) {
+                        serde_json::to_writer(&mut output, &plan)?;
+                        writeln!(output)?;
+                    }
+                }
+            }
+        }
         ["annotate", input, annotations, output] => {
             let mut runs = read_runs(&[input])?;
             let annotations: Vec<Annotation> =
@@ -105,8 +164,8 @@ fn run(args: Vec<String>) -> Result<()> {
             let runs = read_runs(&[input])?;
             inspect(&runs)?;
             let case: replay::Case = serde_json::from_reader(fs::File::open(specification)?)?;
-            let summary = replay::check_baseline(&case, &runs, |request| {
-                sample(program, runner_args, request)
+            let summary = replay::check_baseline_rounds(&case, &runs, |request, round| {
+                sample_round(program, runner_args, request, round, Stdio::null()).ok()
             })?;
             println!(
                 "{}",
@@ -123,8 +182,8 @@ fn run(args: Vec<String>) -> Result<()> {
             let runs = read_runs(&[input])?;
             inspect(&runs)?;
             let case: replay::Case = serde_json::from_reader(fs::File::open(specification)?)?;
-            let report = replay::execute(&case, &runs, |request| {
-                sample(program, runner_args, request)
+            let report = replay::execute_rounds(&case, &runs, |request, round| {
+                sample_round(program, runner_args, request, round, Stdio::null()).ok()
             })?;
             write_new(output, &serde_json::to_vec_pretty(&report)?)?;
             println!(
@@ -237,6 +296,22 @@ fn run(args: Vec<String>) -> Result<()> {
                 "Screened {screened} of {total} context pairs and saved evidence to {output}."
             );
         }
+        ["probe-render-text", request, selection, output, "--", program, args @ ..] => {
+            if Path::new(output).exists() {
+                return Err(format!("render check output already exists: {output}").into());
+            }
+            let input = serde_json::from_reader(fs::File::open(request)?)?;
+            let selection = if *selection == "auto" {
+                None
+            } else {
+                Some(serde_json::from_reader(fs::File::open(selection)?)?)
+            };
+            let preview =
+                a2context::pending::rendering::text::measure(input, selection, |batch| {
+                    run_json(program, args, batch, Stdio::inherit()).map_err(|e| e.to_string())
+                })?;
+            write_new(output, &serde_json::to_vec_pretty(&preview)?)?;
+        }
         ["probe-render", request, pointers, output, "--", program, args @ ..] => {
             if Path::new(output).exists() {
                 return Err(format!("render check output already exists: {output}").into());
@@ -316,10 +391,10 @@ fn run(args: Vec<String>) -> Result<()> {
                 .as_ref()
                 .ok_or("Supply the scored candidate report.")?;
             let case = replay::candidates::prefix_trial_case(&input.request, candidate, runner_id)?;
-            input.shadow = Some(replay::shadow::execute(
+            input.shadow = Some(replay::shadow::execute_rounds(
                 input.request.clone(),
                 &case,
-                |body| proposal(program, runner_args, body),
+                |body, round| proposal(program, runner_args, body, round),
             )?);
             write_new(output, &serde_json::to_vec_pretty(&input)?)?;
             println!("Saved the scored request and its two proposal trials to {output}.");
@@ -330,8 +405,8 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             let request = serde_json::from_reader(fs::File::open(request)?)?;
             let case = serde_json::from_reader(fs::File::open(specification)?)?;
-            let report = replay::shadow::execute(request, &case, |body| {
-                proposal(program, runner_args, body)
+            let report = replay::shadow::execute_rounds(request, &case, |body, round| {
+                proposal(program, runner_args, body, round)
             })?;
             write_new(output, &serde_json::to_vec_pretty(&report)?)?;
             println!(
@@ -435,8 +510,21 @@ fn sample(program: &str, arguments: &[&str], request: &Value) -> Option<replay::
     run_json(program, arguments, request, Stdio::null()).ok()
 }
 
-fn proposal(program: &str, args: &[&str], body: &Value) -> Option<replay::Choice> {
-    match run_json(program, args, body, Stdio::inherit()) {
+fn sample_round(
+    program: &str,
+    arguments: &[&str],
+    request: &Value,
+    round: usize,
+    stderr: Stdio,
+) -> Result<replay::Choice> {
+    let mut cmd = Command::new(program);
+    cmd.args(arguments)
+        .env("A2CONTEXT_SAMPLE_INDEX", round.to_string());
+    command_json(&mut cmd, request, stderr)
+}
+
+fn proposal(program: &str, args: &[&str], body: &Value, round: usize) -> Option<replay::Choice> {
+    match sample_round(program, args, body, round, Stdio::inherit()) {
         Ok(choice) => Some(choice),
         Err(error) => {
             eprintln!("Shadow trial failed. {error}");
@@ -451,10 +539,17 @@ fn run_json<T: DeserializeOwned>(
     request: &impl Serialize,
     stderr: Stdio,
 ) -> Result<T> {
+    command_json(Command::new(program).args(arguments), request, stderr)
+}
+
+fn command_json<T: DeserializeOwned>(
+    cmd: &mut Command,
+    request: &impl Serialize,
+    stderr: Stdio,
+) -> Result<T> {
     use std::io::Write;
     let input = serde_json::to_vec(request)?;
-    let mut child = Command::new(program)
-        .args(arguments)
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(stderr)
@@ -466,7 +561,12 @@ fn run_json<T: DeserializeOwned>(
         .write_all(&input);
     let output = child.wait_with_output()?;
     if !output.status.success() {
-        return Err(format!("{program} exited with {}", output.status).into());
+        return Err(format!(
+            "{} exited with {}",
+            cmd.get_program().to_string_lossy(),
+            output.status
+        )
+        .into());
     }
     sent?;
     Ok(serde_json::from_slice(&output.stdout)?)

@@ -52,6 +52,7 @@ pub struct Measurement<'a> {
     pub assistant_prefix: &'a str,
     pub candidates: &'a [Candidate; 2],
     pub baseline_log_odds: f64,
+    pub baseline_log_probs: [f64; 2],
     pub baseline_outside_pair_probability: f64,
     pub effects: Vec<RecordedEffect<'a>>,
 }
@@ -73,6 +74,7 @@ pub struct RecordedEffect<'a> {
     pub replacement: &'a str,
     pub log_odds: f64,
     pub change_log_odds: f64,
+    pub log_probs: [f64; 2],
     pub outside_pair_probability: f64,
 }
 
@@ -211,6 +213,7 @@ pub(super) fn verify<'a>(
             replacement: &effect.intervention.replacement,
             log_odds,
             change_log_odds,
+            log_probs: score.log_probs,
             outside_pair_probability: score.outside_pair_probability(),
         });
     }
@@ -250,6 +253,7 @@ pub(super) fn verify<'a>(
         assistant_prefix: &report.assistant_prefix,
         candidates: &report.candidates,
         baseline_log_odds: baseline,
+        baseline_log_probs: report.scores.conditions[0].log_probs,
         baseline_outside_pair_probability: report.scores.conditions[0].outside_pair_probability(),
         effects,
     })

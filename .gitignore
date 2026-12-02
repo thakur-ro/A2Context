@@ -18,3 +18,8 @@ node_modules/
 /examples/exgentic-*.manifest.json
 /scripts/study_*.py
 /scripts/import_exgentic*.py
+
+.a2context/
+
+/integrations/ambient/build/
+*.egg-info/

@@ -74,5 +74,68 @@ def verify(binary):
     print("Verified trace counts, missing evidence, scoped witnesses, retries, late spans, redaction and schema 35 recovery.")
 
 
+def verify_response_items(binary):
+    def response(n, items, **state):
+        span = call(n)
+        span["attributes"].extend(attrs({
+            "a2context.request.body": json.dumps({"input": items, **state})
+        }))
+        return span
+
+    invoke = {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+              "name": "lookup", "arguments": "{}"}
+    result = {"type": "function_call_output", "call_id": "call_1", "output": "value"}
+    after_missing = response(8, [result, invoke])
+    missing_id = response(9, [{"type": "function_call_output", "output": "value"}])
+    duplicate = response(10, [invoke, invoke, result])
+    spans = [
+        response(7, [{"role": "user", "content": "Look up the value"}, invoke, result]),
+        after_missing, missing_id, duplicate,
+        response(11, [result], previous_response_id="resp_1"),
+        response(12, [result], conversation={"id": "conv_1"}),
+        response(13, [{"type": "item_reference", "id": "fc_1"}, result]),
+        response(14, [{"type": "function_call_output", "call_id": "call_1"}]),
+        response(15, "Look up the value"),
+        response(16, "Continue", previous_response_id="resp_1"),
+        response(17, [invoke, {**result, "output": [{"type": "input_text", "text": "value"}]}]),
+        response(18, [invoke, {**result, "call_id": "fc_1"}]),
+    ]
+    expected = {after_missing["traceId"]: ("/input/0", 0),
+                missing_id["traceId"]: ("/input/0", None),
+                duplicate["traceId"]: ("/input/2", 2),
+                spans[-1]["traceId"]: ("/input/1", 0)}
+    with TemporaryDirectory() as tmp:
+        db = Path(tmp) / "responses.sqlite"
+        with server(binary, db, "--capture-content", "--retain-days", "365") as base:
+            send_traces(base, export(*spans))
+            send_traces(base, export(*spans))
+            score = get(base, "tool-reference-score", user="alice")
+            assert score["check"] == "request-tool-result-reference-v2"
+            assert [score[k] for k in ("clear", "affected", "unresolved", "outside", "unknown_applicability")] == [2, 4, 4, 1, 1], score
+            assert abs(score["pass_pct"] - 100 / 3) < 1e-8 and score["coverage_pct"] == 60
+            for ref in score["examples"]:
+                pointer, matches = expected[ref["trace"].removeprefix("otlp:")]
+                assert ref["pointer"] == pointer
+                witness = get(base, "trace", id=ref["trace"], call=ref["call"])["tool_reference_issue"]
+                assert witness == {"pointer": pointer, "matching_prior_calls": matches,
+                                   "has_invocation_id": matches is not None}
+            assert len(score["examples"]) == len(expected)
+            cards = get(base, "findings", kind="tool_reference")["rows"]
+            assert len(cards) == 3, cards
+            assert {card["evidence"]["detail"]["reason"] for card in cards} == {
+                "missing_id", "missing_invocation", "ambiguous_invocation"}
+        with sqlite3.connect(db) as sql:
+            sql.execute("ALTER TABLE tool_reference_scores DROP COLUMN pointer")
+            sql.execute("UPDATE tool_reference_scores SET status='unknown_applicability', call_id=NULL, message_index=NULL")
+            sql.execute("DELETE FROM observations WHERE kind='tool_reference'")
+            sql.execute("PRAGMA user_version=97")
+        with server(binary, db, "--capture-content", "--retain-days", "365") as base:
+            assert get(base, "tool-reference-score", user="alice") == score
+            assert len(get(base, "findings", kind="tool_reference")["rows"]) == 3
+    print("Verified same-request function results, stateful uncertainty, and Responses score backfill.")
+
+
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]).resolve())
+    binary = Path(sys.argv[1]).resolve()
+    verify(binary)
+    verify_response_items(binary)

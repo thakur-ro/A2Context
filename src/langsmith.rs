@@ -87,6 +87,9 @@ pub fn import(document: &Value) -> Result<Vec<Run>, String> {
         {
             rows.iter()
                 .map(|row| TraceSpan {
+                    propagated_exception: None,
+                    nested_error_type: None,
+                    returned_exception: None,
                     id: string(row, "id").expect("validated run id").to_owned(),
                     parent_span_id: string(row, "parent_run_id").map(str::to_owned),
                     name: string(row, "name").map(str::to_owned),
@@ -102,6 +105,7 @@ pub fn import(document: &Value) -> Result<Vec<Run>, String> {
             source: project.map_or_else(|| "langsmith".to_owned(), |id| format!("langsmith:{id}")),
             organization_id,
             user_id,
+            span_conversations: Default::default(),
             conversation_id: thread,
             calls,
             spans,

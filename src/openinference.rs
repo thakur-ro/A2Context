@@ -30,6 +30,49 @@ pub(crate) fn kind(attrs: &Value) -> Option<Kind> {
     }
 }
 
+/// Only complete lists report cardinality. Indexed attributes may be truncated.
+pub(crate) fn retrieval_count(attrs: &Value, span: &str) -> Option<crate::RetrievalCount> {
+    if kind(attrs) != Some(Kind::Retriever) {
+        return None;
+    }
+    let direct = attrs["retrieval.documents"].as_array().map(Vec::len);
+    let output = &attrs["output.value"];
+    let decoded;
+    let value = if let Some(text) = output.as_str() {
+        decoded = serde_json::from_str::<Value>(text).ok();
+        decoded.as_ref()
+    } else {
+        Some(output)
+    };
+    let wrapped = value.and_then(|v| v["documents"].as_array()).map(Vec::len);
+    let (value, field) = match (direct, wrapped) {
+        (Some(a), Some(b)) if a != b => return None,
+        (Some(n), _) => (n, "retrieval.documents"),
+        (None, Some(n)) => (n, "output.value#/documents"),
+        _ => return None,
+    };
+    for key in attrs.as_object()?.keys() {
+        if let Some(index) = key
+            .strip_prefix("retrieval.documents.")
+            .and_then(|s| s.split_once('.'))
+            .and_then(|(s, _)| s.parse::<usize>().ok())
+        {
+            if index >= value {
+                return None;
+            }
+        }
+    }
+    Some(crate::RetrievalCount {
+        value,
+        evidence: Evidence {
+            span_id: Some(span.to_owned()),
+            field: field.to_owned(),
+            message_index: None,
+            part_index: None,
+        },
+    })
+}
+
 pub(crate) fn scope_id(attrs: &Value, field: &str) -> Option<String> {
     attrs.get(KIND)?;
     available(attrs.get(field)?)?
@@ -69,6 +112,7 @@ pub(crate) fn record(call: &mut Call, attrs: &Value, name: Option<&str>, kind: K
             }
             call.retrieval = Some(Retrieval {
                 label: name.unwrap_or("Retrieval").into(),
+                reported_count: None,
                 documents: indexed(&fields, "retrieval.documents.")
                     .values()
                     .filter_map(|fields| document(call, fields, "", "retrieved_document", None))
@@ -166,7 +210,7 @@ fn record_llm(call: &mut Call, fields: &Fields<'_>) {
             );
         }
     }
-    for message in inputs.values() {
+    for (&message_index, message) in &inputs {
         let role = string(message, "message.role");
         let is_tool = matches!(role, Some("tool" | "function"));
         for part in parts(message) {
@@ -177,14 +221,16 @@ fn record_llm(call: &mut Call, fields: &Fields<'_>) {
                     } else {
                         "message"
                     };
-                    add_context(call, field.path, kind, role, field.value);
+                    let mut item = capture_context(call, field.path, kind, role, field.value);
                     if let Some(id) = string(message, "message.tool_call_id").filter(|_| is_tool) {
+                        item.evidence.message_index = Some(message_index);
                         call.tool_results.push(ToolResult {
                             tool_call_id: id.into(),
                             outcome: available(field.value).map(json_container),
-                            evidence: evidence(call, field.path),
+                            evidence: item.evidence.clone(),
                         });
                     }
+                    call.context.push(item);
                 }
                 Part::Tool(tool) => {
                     if let Some(field) = tool.get("tool_call.function.arguments") {
@@ -205,12 +251,7 @@ fn record_llm(call: &mut Call, fields: &Fields<'_>) {
             }
         }
     }
-    let documents = indexed(fields, "input.documents.");
-    let items: Vec<_> = documents
-        .values()
-        .filter_map(|fields| document(call, fields, "", "input_document", None))
-        .collect();
-    call.context.extend(items);
+    append_received_documents(call, fields);
 
     for tool in indexed(fields, "llm.tools.").values() {
         if let Some(field) = tool
@@ -223,14 +264,18 @@ fn record_llm(call: &mut Call, fields: &Fields<'_>) {
 
     let outputs = indexed(fields, "llm.output_messages.");
     if outputs.is_empty() && fields.contains_key("output.value") {
+        let output = payload(fields, "output.value", "output.mime_type");
         add_decision(
             call,
             "output.value",
             "model_output",
             "Model output",
-            payload(fields, "output.value", "output.mime_type"),
+            output.clone(),
             None,
         );
+        if let (Some("openai"), Some(output)) = (string(fields, "llm.system"), output.as_ref()) {
+            record_response_functions(call, output);
+        }
     }
     for message in outputs.values() {
         for part in parts(message) {
@@ -282,6 +327,62 @@ fn record_llm(call: &mut Call, fields: &Fields<'_>) {
             }
         }
     }
+}
+
+fn record_response_functions(call: &mut Call, value: &Value) {
+    let Some([response]) = value.as_array().map(Vec::as_slice) else {
+        return;
+    };
+    let Some(output) = response["output"]
+        .as_array()
+        .filter(|_| response["object"] == "response")
+    else {
+        return;
+    };
+    for (index, item) in output.iter().enumerate() {
+        let (Some(name), Some(id), Some(args)) = (
+            item["name"].as_str(),
+            item["call_id"].as_str(),
+            item["arguments"].as_str(),
+        ) else {
+            continue;
+        };
+        if item["type"] != "function_call"
+            || [name, id, args]
+                .iter()
+                .any(|s| s.trim().is_empty() || *s == REDACTED)
+        {
+            continue;
+        }
+        add_decision(
+            call,
+            &format!("output.value#/0/output/{index}/arguments"),
+            "tool_call",
+            name,
+            Some(json_payload(&item["arguments"])),
+            Some(id),
+        );
+    }
+}
+
+pub(crate) fn record_received_documents(call: &mut Call, attrs: &Value) {
+    let Some(attrs) = attrs.as_object() else {
+        return;
+    };
+    let fields = attrs
+        .iter()
+        .filter(|(path, _)| path.starts_with("input.documents."))
+        .map(|(path, value)| (path.as_str(), Field { path, value }))
+        .collect();
+    append_received_documents(call, &fields);
+}
+
+fn append_received_documents(call: &mut Call, fields: &Fields<'_>) {
+    let items: Vec<_> = indexed(fields, "input.documents.")
+        .values()
+        .filter_map(|fields| document(call, fields, "", "input_document", None))
+        .collect();
+    call.context.extend(items);
 }
 
 fn indexed<'a>(fields: &Fields<'a>, prefix: &str) -> BTreeMap<usize, Fields<'a>> {

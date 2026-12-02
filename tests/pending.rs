@@ -93,3 +93,38 @@ fn renderer_receives_independent_removals_in_captured_order_and_preserves_reject
     assert_eq!(view["render_check"]["fields"][0]["status"], "changed");
     assert_eq!(view["render_check"]["fields"][1]["status"], "unrenderable");
 }
+
+#[test]
+fn text_omission_requires_a_stable_repeat_and_a_responsive_control() {
+    use pending::rendering::text::{measure, RenderedText};
+    let body = json!({"system":"instructions","messages":[{"role":"user","content":"question"}]});
+    for (repeat, control, expected) in [
+        ("a", "b", "unchanged"),
+        ("x", "b", "inconclusive"),
+        ("a", "a", "inconclusive"),
+    ] {
+        let request = serde_json::from_value(
+            json!({"version":1,"attributes":{"a2context.request.body":body.to_string()}}),
+        )
+        .unwrap();
+        let receipt = measure(request, None, |batch| {
+            let requests = batch["requests"].as_array().unwrap();
+            assert_eq!(requests.len(), 4);
+            assert_eq!(requests[0], requests[1]);
+            assert_ne!(requests[2]["messages"], body["messages"]);
+            assert!(requests[3].get("system").is_none());
+            Ok(RenderedText {
+                renderer: "fixture".into(),
+                renderer_sha256: "a".repeat(64),
+                prompts: ["a", repeat, control, "a"].map(|s| Some(s.into())).to_vec(),
+            })
+        })
+        .unwrap();
+        let view = inspection(json!({"request":receipt}));
+        assert_eq!(view["render_check"]["fields"][0]["status"], expected);
+        assert_eq!(view["render_check"]["unit"], "utf8_bytes");
+        assert!(!receipt.attributes["a2context.render_check"]
+            .to_string()
+            .contains("instructions"));
+    }
+}

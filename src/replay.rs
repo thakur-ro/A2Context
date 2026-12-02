@@ -3,13 +3,22 @@
 pub mod batch;
 pub mod candidates;
 mod capture;
+pub mod catalog;
+pub mod catalog_order;
 mod distribution;
+pub mod follow_through;
 mod matching;
 pub mod position;
 pub mod prefill;
 pub(crate) mod probe_patterns;
+pub mod received_quantity;
+use crate::record_fields;
+pub mod retrieval_expansion;
+pub mod retrieval_order;
 pub mod shadow;
 mod source_binding;
+pub mod tool_order;
+pub mod value_edit;
 pub(crate) use capture::{
     capture_availability, capture_profiles, captured_container, has_input_profile,
 };
@@ -24,7 +33,7 @@ use matching::Matcher;
 
 use crate::{Availability, ContextItem, Run, TextRange};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -41,6 +50,29 @@ pub struct Choice {
     pub kind: String,
     pub label: String,
     pub outcome: Value,
+}
+
+impl Choice {
+    /// Count the tool proposals in one completed chat response.
+    pub fn tool_count(&self) -> Option<usize> {
+        let named = |name: &str| !name.trim().is_empty();
+        match self.kind.as_str() {
+            "model_output" => self.outcome.is_string().then_some(0),
+            "tool_call" => (named(&self.label)
+                && matching::structured_outcome(&self.outcome)
+                    .is_some_and(|args| args.is_object()))
+            .then_some(1),
+            "tool_calls" => {
+                let calls = self.outcome.as_array()?;
+                (calls.len() >= 2
+                    && calls.iter().all(|call| {
+                        call["name"].as_str().is_some_and(named) && call["arguments"].is_object()
+                    }))
+                .then_some(calls.len())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -95,6 +127,8 @@ pub enum Operation {
     ReplaceTextFragment,
     ReplaceJson,
     RemoveJson,
+    /// Exchange two complete declarations. The replacement names the second request pointer.
+    SwapToolDefinitions,
 }
 
 impl Operation {
@@ -235,7 +269,11 @@ fn prepare_case<'case, 'run>(
     if case.test_pair && case.interventions.len() != 2 {
         return Err("a pair test requires exactly two interventions".into());
     }
-    let (call, recorded) = locate(runs, &case.location)?;
+    let (call, recorded) = locate(
+        runs,
+        &case.location,
+        case.match_rule == MatchRule::ToolCount,
+    )?;
     let baseline_request_sha256 = sha256(case.request.to_string().as_bytes());
     verified_request(call, &baseline_request_sha256)?;
     let edits = prepare_edits(call, &case.request, &case.interventions, case.test_pair)?;
@@ -295,7 +333,16 @@ pub fn validate_case<'a>(
 pub fn check_baseline(
     case: &Case,
     runs: &[Run],
-    sample: impl FnMut(&Value) -> Option<Choice>,
+    mut sample: impl FnMut(&Value) -> Option<Choice>,
+) -> Result<Summary, String> {
+    check_baseline_rounds(case, runs, |request, _| sample(request))
+}
+
+/// Pass the zero-based sampling round to a baseline runner.
+pub fn check_baseline_rounds(
+    case: &Case,
+    runs: &[Run],
+    sample: impl FnMut(&Value, usize) -> Option<Choice>,
 ) -> Result<Summary, String> {
     let prepared = prepare_case(case, runs)?;
     let matcher = Matcher::new(&prepared.match_rule, &prepared.recorded)?;
@@ -306,7 +353,16 @@ pub fn check_baseline(
 pub fn execute(
     case: &Case,
     runs: &[Run],
-    sample: impl FnMut(&Value) -> Option<Choice>,
+    mut sample: impl FnMut(&Value) -> Option<Choice>,
+) -> Result<Replay, String> {
+    execute_rounds(case, runs, |request, _| sample(request))
+}
+
+/// Apply one runner configuration per round across baseline and all edit conditions.
+pub fn execute_rounds(
+    case: &Case,
+    runs: &[Run],
+    sample: impl FnMut(&Value, usize) -> Option<Choice>,
 ) -> Result<Replay, String> {
     let prepared = prepare_case(case, runs)?;
     score_trials_with(case, prepared, |prepared| {
@@ -435,14 +491,14 @@ fn edited_requests(
 fn sample_conditions(
     requests: &[Value],
     samples: usize,
-    mut sample: impl FnMut(&Value) -> Option<Choice>,
+    mut sample: impl FnMut(&Value, usize) -> Option<Choice>,
 ) -> Vec<Vec<Trial>> {
     let mut trials = vec![Vec::with_capacity(samples); requests.len()];
     // Rotate condition order across rounds so baseline is not always sampled first.
     for round in 0..samples {
         for offset in 0..requests.len() {
             let index = (round + offset) % requests.len();
-            trials[index].push(match sample(&requests[index]) {
+            trials[index].push(match sample(&requests[index], round) {
                 Some(choice) => Trial::Completed { choice },
                 None => Trial::Failed,
             });
@@ -465,6 +521,11 @@ pub fn rescore(
         return Err("rescoring requires a new replay ID".into());
     }
     let rule = rule.normalized();
+    if rule == MatchRule::ToolCount && locate(runs, &report.location, true)?.1 != report.recorded {
+        return Err(
+            "Tool count needs a replay recorded against the complete tool proposal batch.".into(),
+        );
+    }
     let matcher = Matcher::new(&rule, &report.recorded)?;
     report.baseline_summary = summarize(&report.baseline, &matcher);
     for variant in &mut report.variants {
@@ -500,7 +561,11 @@ pub fn rescore(
 }
 
 pub fn validate_report(report: &Replay, runs: &[Run]) -> Result<(), String> {
-    let (call, recorded) = locate(runs, &report.location)?;
+    let (call, recorded) = locate(
+        runs,
+        &report.location,
+        report.match_rule == MatchRule::ToolCount || report.recorded.kind == "tool_calls",
+    )?;
     if report.version != 1
         || report.id.trim().is_empty()
         || report
@@ -675,6 +740,12 @@ impl PreparedEdit<'_> {
 }
 
 fn validate_pair(first: &Intervention, second: &Intervention) -> Result<(), String> {
+    if [first, second]
+        .iter()
+        .any(|edit| edit.operation == Operation::SwapToolDefinitions)
+    {
+        return Err("combined pair edits do not support tool declaration swaps".into());
+    }
     validate_distinct_paths(first, second, "a pair test")
 }
 
@@ -699,6 +770,20 @@ fn validate_distinct_paths(
     second: &Intervention,
     design: &str,
 ) -> Result<(), String> {
+    for (edit, other) in [(first, second), (second, first)] {
+        if edit.operation == Operation::SwapToolDefinitions
+            && std::iter::once(&other.pointer)
+                .chain(
+                    (other.operation == Operation::SwapToolDefinitions)
+                        .then_some(&other.replacement),
+                )
+                .any(|path| {
+                    path_includes(&edit.replacement, path) || path_includes(path, &edit.replacement)
+                })
+        {
+            return Err(format!("{design} requires disjoint tool declarations"));
+        }
+    }
     let disjoint_fragments = first.pointer == second.pointer
         && first
             .text_range
@@ -831,6 +916,7 @@ fn complete_interaction(
 fn locate<'a>(
     runs: impl IntoIterator<Item = &'a Run>,
     location: &Location,
+    complete_choice: bool,
 ) -> Result<(&'a crate::Call, Choice), String> {
     let call = runs
         .into_iter()
@@ -842,14 +928,75 @@ fn locate<'a>(
         .iter()
         .find(|decision| decision.id == location.decision_id)
         .ok_or("replay target decision was not found")?;
-    Ok((
-        call,
-        Choice {
-            kind: decision.kind.clone(),
-            label: decision.label.clone(),
-            outcome: decision.outcome.clone(),
-        },
-    ))
+    let recorded = Choice {
+        kind: decision.kind.clone(),
+        label: decision.label.clone(),
+        outcome: decision.outcome.clone(),
+    };
+    let choice = if complete_choice {
+        completed_choice(call, recorded)
+            .ok_or("Tool count needs a complete captured chat choice.")?
+    } else {
+        recorded
+    };
+    Ok((call, choice))
+}
+
+fn completed_choice(call: &crate::Call, recorded: Choice) -> Option<Choice> {
+    let finish = call.completed_choice.as_ref()?;
+    let receipt = &finish.evidence;
+    receipt.message_index?;
+    receipt.span_id.as_ref()?;
+    let mut parts = BTreeSet::new();
+    for decision in &call.decisions {
+        let location = &decision.evidence;
+        if location.span_id != receipt.span_id
+            || location.field != receipt.field
+            || location.message_index != receipt.message_index
+            || !parts.insert(location.part_index?)
+            || !matches!(decision.kind.as_str(), "model_output" | "tool_call")
+        {
+            return None;
+        }
+    }
+    let mut proposals: Vec<_> = call
+        .decisions
+        .iter()
+        .filter(|d| d.kind == "tool_call")
+        .collect();
+    match (
+        finish.reason.as_str(),
+        recorded.kind.as_str(),
+        proposals.len(),
+    ) {
+        ("stop", "model_output", 0) | ("tool_calls", "tool_call", 1) => Some(recorded),
+        ("tool_calls", "tool_call", 2..) => {
+            let mut ids = BTreeSet::new();
+            if !proposals.iter().all(|d| {
+                d.tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && ids.insert(id))
+            }) {
+                return None;
+            }
+            proposals.sort_unstable_by_key(|d| d.evidence.part_index);
+            let outcomes = proposals
+                .iter()
+                .map(|d| {
+                    let arguments = matching::structured_outcome(&d.outcome)?;
+                    arguments.as_object()?;
+                    Some(json!({"name":d.label,"arguments":arguments}))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let choice = Choice {
+                kind: "tool_calls".into(),
+                label: "Tool proposals".into(),
+                outcome: Value::Array(outcomes),
+            };
+            choice.tool_count().map(|_| choice)
+        }
+        _ => None,
+    }
 }
 
 fn recorded_context<'a>(
@@ -898,11 +1045,31 @@ fn prepare_edit<'a>(
             ))
         }
     };
+    if intervention.operation == Operation::SwapToolDefinitions {
+        return catalog_order::prepare(call, intervention);
+    }
     let (before, after, captured_context_sha256) = if intervention.operation.is_text()
         || text_range.is_some()
     {
+        let payload = if intervention.operation.is_text()
+            && (item.kind == "tool_call_response" || item.role.as_deref() == Some("user"))
+        {
+            call.recorded_request.as_ref().and_then(|recorded| {
+                let request = recorded.parse().ok()?;
+                if item.kind == "tool_call_response" {
+                    let (bound, content) = capture::tool_message_field(call, item, &request)?;
+                    (bound == pointer).then(|| content.to_owned())
+                } else {
+                    let (bound, content) = capture::user_part_fields(call, &request)
+                        .remove(intervention.context_id.as_str())?;
+                    (bound == pointer).then(|| content.to_owned())
+                }
+            })
+        } else {
+            None
+        };
         (
-            Value::String(text.into()),
+            Value::String(payload.unwrap_or_else(|| text.to_owned())),
             Some(Value::String(intervention.replacement.clone())),
             sha256(text.as_bytes()),
         )

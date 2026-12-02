@@ -43,6 +43,10 @@
             "null"
           ]
         },
+        "span_conversations": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "spans": {
           "type": "array",
           "items": { "$ref": "#/$defs/span" }
@@ -61,6 +65,40 @@
       "required": ["id"],
       "properties": {
         "id": { "type": "string" },
+        "propagated_exception": {
+          "type": "object",
+          "required": ["kind", "root", "root_event", "stage", "stage_event"],
+          "properties": {
+            "kind": { "type": "string" },
+            "root": { "type": "string" },
+            "root_event": { "type": "integer", "minimum": 0 },
+            "stage": { "type": "string" },
+            "stage_name": { "type": ["string", "null"] },
+            "stage_event": { "type": "integer", "minimum": 0 },
+            "last_tool_response": {
+              "type": "object",
+              "required": ["evidence", "invocation", "excerpt", "truncated"],
+              "properties": {
+                "evidence": { "$ref": "#/$defs/evidence" },
+                "invocation": { "type": "string" },
+                "excerpt": { "type": "string" },
+                "truncated": { "type": "boolean" }
+              }
+            },
+            "model_span": { "type": ["string", "null"] },
+            "finish_reason": { "type": ["string", "null"] }
+          }
+        },
+        "returned_exception": {
+          "type": "object",
+          "required": ["kind", "bytes"],
+          "properties": {
+            "kind": { "type": "string" },
+            "bytes": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer", "minimum": 0 } },
+            "result_pointer": { "type": "string", "description": "JSON Pointer to the string containing these bytes in a JSON tool result." }
+          }
+        },
+        "nested_error_type": { "type": "string" },
         "parent_span_id": { "type": ["string", "null"] },
         "name": { "type": ["string", "null"] },
         "started_at": { "type": ["string", "null"] }
@@ -108,6 +146,18 @@
             "null"
           ]
         },
+        "render_check": {
+          "type": ["object", "null"],
+          "required": ["evidence", "report"],
+          "properties": {
+            "evidence": { "$ref": "#/$defs/evidence" },
+            "report": {
+              "type": "object",
+              "required": ["version", "renderer", "renderer_sha256", "request_sha256", "baseline", "repeat", "control", "removals"],
+              "properties": {"version": {"const": 2}}
+            }
+          }
+        },
         "recorded_request": {
           "type": ["object", "null"],
           "required": ["body", "evidence"],
@@ -120,13 +170,98 @@
             "evidence": { "$ref": "#/$defs/evidence" }
           }
         },
+        "answer_check": {
+          "type": "object",
+          "required": ["evidence", "report"],
+          "properties": {
+            "evidence": { "$ref": "#/$defs/evidence" },
+            "report": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version", "check_id", "check_version", "request_sha256", "target", "result", "reply_scope", "reply_value"],
+              "properties": {
+                "version": { "const": 1 },
+                "check_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "check_version": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "request_sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+                "target": { "type": "object", "$ref": "#/$defs/context/properties/request_fragment" },
+                "result": { "type": "object", "$ref": "#/$defs/context/properties/request_fragment" },
+                "reply_scope": { "type": "string", "pattern": "^/" },
+                "reply_value": { "type": "string", "pattern": "^/" }
+              }
+            }
+          }
+        },
+        "tool_error": { "$ref": "#/$defs/evidence" },
+        "tool_error_type": {
+          "type": "object",
+          "required": ["name", "evidence"],
+          "properties": {
+            "name": { "type": "string" },
+            "evidence": { "$ref": "#/$defs/evidence" }
+          }
+        },
+        "inference_error": { "$ref": "#/$defs/evidence" },
+        "output_limit": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/evidence" } },
+        "executed_tool_arguments": {
+          "type": "object",
+          "required": ["value", "evidence"],
+          "properties": {
+            "value": { "type": ["object", "string"] },
+            "evidence": { "$ref": "#/$defs/evidence" }
+          }
+        },
+        "tool_binding": {
+          "type": "object",
+          "required": ["received", "ignored", "evidence"],
+          "properties": {
+            "received": { "type": "array", "items": { "type": "string" } },
+            "ignored": { "type": "array", "items": { "type": "string" } },
+            "evidence": { "$ref": "#/$defs/evidence" }
+          }
+        },
+        "native_tool_definition": {
+          "type": "object",
+          "required": ["definition", "evidence"],
+          "properties": {
+            "definition": { "type": "object" },
+            "evidence": { "$ref": "#/$defs/evidence" }
+          }
+        },
+        "completed_choice": {
+          "type": "object",
+          "required": ["reason", "evidence"],
+          "properties": {
+            "reason": { "enum": ["stop", "tool_calls"] },
+            "evidence": { "$ref": "#/$defs/evidence" }
+          }
+        },
+        "prompt_processing": {
+          "type": "object",
+          "required": ["rendered_tokens", "processed_tokens", "request", "receipt"],
+          "properties": {
+            "rendered_tokens": { "type": "integer", "minimum": 1 },
+            "processed_tokens": { "type": "integer", "minimum": 0 },
+            "request": { "$ref": "#/$defs/evidence" },
+            "receipt": { "$ref": "#/$defs/evidence" }
+          }
+        },
+        "tool_ok": { "$ref": "#/$defs/evidence" },
         "ended_at": { "type": ["string", "null"] },
         "retrieval": {
           "type": ["object", "null"],
           "required": ["label", "documents"],
           "properties": {
             "label": { "type": "string" },
-            "documents": { "type": "array", "items": { "$ref": "#/$defs/context" } }
+            "documents": { "type": "array", "items": { "$ref": "#/$defs/context" } },
+            "reported_count": {
+              "type": "object",
+              "required": ["value", "evidence"],
+              "properties": {
+                "value": { "type": "integer", "minimum": 0 },
+                "evidence": { "$ref": "#/$defs/evidence" }
+              }
+            }
           }
         },
         "context_metadata": {

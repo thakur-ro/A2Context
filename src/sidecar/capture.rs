@@ -178,6 +178,16 @@ pub(super) fn replace(tx: &Transaction<'_>, id: &str, run: Option<&Run>) -> rusq
                     .and_then(|r| review_pair(call, r))
                     .map(|s| s.to_string())
             ])?;
+            if let Some(retrieval) = &call.retrieval {
+                let count = retrieval.reported_count.as_ref();
+                tx.prepare_cached("INSERT INTO search_results VALUES (?,?,?,?)")?
+                    .execute(params![
+                        id,
+                        call.id,
+                        count.map(|c| c.value),
+                        count.map(|c| &c.evidence.field),
+                    ])?;
+            }
             super::target_patterns::index(tx, id, call)?;
             super::prefix_patterns::index(tx, run, call)?;
             if let Some(report) = report {

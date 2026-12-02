@@ -10,6 +10,8 @@ Giga Chang’s context-render informed the use of named sources across sessions.
 
 Stefan Heimersheim and Neel Nanda’s guide informed the decoder-block intervention controls. The replay intervals use Wassily Hoeffding’s bound under independent sampling. [Activation patching guide](https://arxiv.org/abs/2404.15255) · [Hoeffding, 1963](https://doi.org/10.1080/01621459.1963.10500830)
 
+Nelson F. Liu and colleagues measured how the position of relevant information affects answers in multi-document and key-value tasks. Their work informed the retrieved-record order experiment. [Lost in the Middle, TACL 2024](https://aclanthology.org/2024.tacl-1.9/)
+
 ## Interoperability
 
 The local stdio adapter uses the official Rust SDK for Model Context Protocol. [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk)

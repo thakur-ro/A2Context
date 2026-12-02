@@ -64,11 +64,14 @@
 //! for what each result measures.
 
 pub mod activation;
+pub mod answer_check;
+pub mod answer_field;
 pub mod conflict_query;
 pub mod context_changes;
 pub mod context_links;
 pub mod context_patterns;
 pub mod context_screening;
+pub mod dated_record;
 pub mod decision_changes;
 pub mod document_handoffs;
 pub mod exgentic;
@@ -78,11 +81,15 @@ mod openinference;
 pub mod otlp;
 pub mod pending;
 pub mod preflight;
+mod record_fields;
 pub mod replay;
 pub mod replay_effects;
 mod scoped_calls;
+pub mod scoped_observation;
 pub mod source_profiles;
 mod span_metadata;
+pub mod sqlite_proposal;
+pub mod tool_arguments;
 pub mod tool_contract;
 mod tool_patterns;
 pub mod turn_evidence;
@@ -110,17 +117,80 @@ pub struct Run {
     pub organization_id: Option<String>,
     pub user_id: Option<String>,
     pub conversation_id: Option<String>,
+    /// Reported span-level conversations when the trace contains more than one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub span_conversations: BTreeMap<String, String>,
     pub calls: Vec<Call>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spans: Vec<TraceSpan>,
 }
 
+/// Scope for joins that depend on two calls sharing conversation history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum ConversationScope<'a> {
+    Trace,
+    Conversation(&'a str),
+    UnassignedSpan(&'a str),
+}
+
+impl Run {
+    pub fn conversation_scope<'a>(&'a self, span: &'a str) -> ConversationScope<'a> {
+        if self.span_conversations.is_empty() {
+            ConversationScope::Trace
+        } else if let Some(id) = self.span_conversations.get(span) {
+            ConversationScope::Conversation(id)
+        } else {
+            ConversationScope::UnassignedSpan(span)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraceSpan {
+    /// The same recorded exception reached the workflow root along this tool's branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub propagated_exception: Option<PropagatedException>,
+    /// A child exception message matches these UTF-8 bytes in the parent tool result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_exception: Option<ReturnedException>,
+    /// Captured error type on an ERROR span whose timestamps fall inside its parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_error_type: Option<String>,
     pub id: String,
     pub parent_span_id: Option<String>,
     pub name: Option<String>,
     pub started_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PropagatedException {
+    pub kind: String,
+    pub root: String,
+    pub root_event: usize,
+    pub stage: String,
+    pub stage_name: Option<String>,
+    pub stage_event: usize,
+    /// A single tool response in the final input message of the linked model call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool_response: Option<ReceivedToolResponse>,
+    pub model_span: Option<String>,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReceivedToolResponse {
+    pub evidence: Evidence,
+    pub invocation: String,
+    pub excerpt: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReturnedException {
+    pub kind: String,
+    pub bytes: [usize; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_pointer: Option<String>,
 }
 
 /// One captured inference step, including its context and recorded decisions.
@@ -134,14 +204,48 @@ pub struct Call {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
+    /// An explicit error status reported by an instrumented tool execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_error: Option<Evidence>,
+    /// The error category reported on the failed execution span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_error_type: Option<ToolErrorType>,
+    /// An explicit error status reported by an instrumented model call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_error: Option<Evidence>,
+    /// Recorded response choices whose finish reason was `length`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_limit: Vec<Evidence>,
+    /// The tool execution span explicitly reported OK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_ok: Option<Evidence>,
+    /// Finish reason for a single, normally completed GenAI assistant choice with recognized parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_choice: Option<CompletedChoice>,
+    /// Prompt token counts reported by the runtime and bound to the captured request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_processing: Option<PromptProcessing>,
+    /// A discovery receipt attached by the dispatcher to this execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tool_definition: Option<NativeToolDefinition>,
+    /// Arguments recorded by the tool execution span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_tool_arguments: Option<ExecutedToolArguments>,
+    /// Top-level arguments reported at the tool's binding boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_binding: Option<ToolBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval: Option<Retrieval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_request: Option<RecordedRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_check: Option<answer_check::Captured>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_metadata: Option<ContextMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_receipt: Option<preflight::CapturedReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_check: Option<pending::rendering::text::Captured>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_probes: Option<replay::candidates::CapturedReports>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,9 +262,37 @@ pub struct Call {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExecutedToolArguments {
+    pub value: Value,
+    pub evidence: Evidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolBinding {
+    pub received: Vec<String>,
+    pub ignored: Vec<String>,
+    pub evidence: Evidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolErrorType {
+    pub name: String,
+    pub evidence: Evidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Retrieval {
     pub label: String,
     pub documents: Vec<ContextItem>,
+    /// Length of a complete result list reported by the producer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_count: Option<RetrievalCount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RetrievalCount {
+    pub value: usize,
+    pub evidence: Evidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,6 +300,26 @@ pub struct ContextMetadata {
     pub evidence: Evidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompletedChoice {
+    pub reason: String,
+    pub evidence: Evidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PromptProcessing {
+    pub rendered_tokens: u32,
+    pub processed_tokens: u32,
+    pub request: Evidence,
+    pub receipt: Evidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeToolDefinition {
+    pub definition: Value,
+    pub evidence: Evidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -423,6 +575,19 @@ pub fn validate(run: &Run) -> Result<(), String> {
     }
     unique_ids(run.calls.iter().map(|call| call.id.as_str()), "call")?;
     unique_ids(run.spans.iter().map(|span| span.id.as_str()), "trace span")?;
+    if !run.span_conversations.is_empty() {
+        let span_ids: BTreeSet<_> = run.spans.iter().map(|s| &s.id).collect();
+        let conversations: BTreeSet<_> = run.span_conversations.values().collect();
+        if run.conversation_id.is_some()
+            || conversations.len() < 2
+            || run
+                .span_conversations
+                .iter()
+                .any(|(id, conversation)| conversation.trim().is_empty() || !span_ids.contains(id))
+        {
+            return Err("mixed conversations require distinct span-level IDs and no trace-level conversation".into());
+        }
+    }
     for call in &run.calls {
         if let Some(request) = &call.recorded_request {
             request
@@ -437,6 +602,15 @@ pub fn validate(run: &Run) -> Result<(), String> {
         }
         unique_ids(call.context.iter().map(|item| item.id.as_str()), "context")?;
         if let Some(retrieval) = &call.retrieval {
+            if let Some(count) = &retrieval.reported_count {
+                if count.value < retrieval.documents.len() || count.evidence.field.trim().is_empty()
+                {
+                    return Err(format!(
+                        "call {}: inconsistent reported retrieval count",
+                        call.id
+                    ));
+                }
+            }
             unique_ids(
                 retrieval.documents.iter().map(|item| item.id.as_str()),
                 "retrieved document",
@@ -727,7 +901,11 @@ fn source_pair<'a>(
 fn nearest_result<'a>(run: &'a Run, index: usize, id: &str) -> Option<(&'a Call, &'a ToolResult)> {
     // A result in a model input arrived before any invocation in its output.
     let mut observed = None;
-    for call in &run.calls[index + 1..] {
+    let scope = run.conversation_scope(&run.calls[index].id);
+    for call in run.calls[index + 1..]
+        .iter()
+        .filter(|c| run.conversation_scope(&c.id) == scope)
+    {
         for result in call
             .tool_results
             .iter()

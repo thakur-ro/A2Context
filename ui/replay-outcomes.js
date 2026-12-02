@@ -93,7 +93,9 @@ function renderOutcomeLabel(cell, report, { status, example, selection }) {
   cell.append(node("strong", outcomeStatuses[status]));
   const choice = conditionTrials(report, example.condition)[example.trial].choice;
   if (!choice) return;
-  cell.append(node("small", [labels[choice.kind] || choice.kind, choice.label].join(" · "), "anchor"));
+  if (report.match_rule?.kind !== "tool_count") {
+    cell.append(node("small", [labels[choice.kind] || choice.kind, choice.label].join(" · "), "anchor"));
+  }
   const value = outcomePreview(report, choice, selection);
   if (value !== undefined) cell.append(node("pre", value.length > 200 ? value.slice(0, 200) + "…" : value, "replay-outcome-value"));
   const sample = node("details", undefined, "replay-outcome-sample");
@@ -110,6 +112,10 @@ function renderOutcomeLabel(cell, report, { status, example, selection }) {
 }
 
 function outcomePreview(report, choice, selection) {
+  if (report.match_rule?.kind === "tool_count" && typeof selection === "number") {
+    return selection + (selection === 1 ? " tool proposal" : " tool proposals");
+  }
+  if (typeof selection === "boolean") return selection ? "Pattern present" : "Pattern absent";
   if (selection && typeof selection === "object") {
     return Object.entries(selection).map(([pointer, value]) => pointer + " = " + JSON.stringify(value)).join("\n");
   }

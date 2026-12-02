@@ -32,7 +32,150 @@ def span(number, request, answer, *, user="usr", env="dev", proposed=False):
     return item
 
 
+def check_user_request_locations(binary):
+    question = "Quel est le café le plus proche ?"
+    input_messages = [{"role": "user", "parts": [{"type": "text", "content": question}]}]
+
+    def example(number, content, field="messages"):
+        observed = span(number, {field: [{"role": "user", "content": content}]}, "Two blocks away.")
+        observed["attributes"] = [attribute for attribute in observed["attributes"]
+                                  if attribute["key"] != "gen_ai.input.messages"]
+        observed["attributes"] += attrs({"gen_ai.input.messages": json.dumps(input_messages)})
+        return observed
+
+    matched, different = example(301, question), example(302, "A different user message.")
+    responses = example(303, question, "input")
+    later_tools = []
+    end = int(responses["startTimeUnixNano"]) + 1
+    responses["endTimeUnixNano"] = str(end)
+    for i in range(1, 6):
+        later_tools.append({**responses, "spanId": f"{i + 0xabc:016x}",
+                            "startTimeUnixNano": str(end + 2*i), "endTimeUnixNano": str(end + 2*i + 1),
+                            "attributes": attrs({"gen_ai.conversation.id": "thread-303",
+                                "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "lookup",
+                                "gen_ai.tool.call.id": str(i), "gen_ai.tool.call.result": "Found."})})
+    matching_trace, different_trace = ("otlp:" + row["traceId"] for row in (matched, different))
+    responses_trace = "otlp:" + responses["traceId"]
+    with TemporaryDirectory() as tmp:
+        with server(binary, Path(tmp) / "verified-user.sqlite", "--capture-content") as base:
+            send_traces(base, export(matched, different, responses, *later_tools))
+            snapshot = get(base, "trace", id=matching_trace, user_messages="recent")
+            receipt, = snapshot["user_messages"]
+            call, = snapshot["trace"]["calls"]
+            assert "recorded_request" not in call
+            assert call["context"][0]["id"] == receipt["item"]
+            assert receipt["request_evidence"]["span_id"] == matched["spanId"]
+            assert receipt["location"] == {"status": "unique", "pointer": "/messages/0/content",
+                                            "bytes": [0, len(question.encode())]}
+            capture = get(base, "trace", id=responses_trace, user_messages="recent")
+            [record] = capture["user_messages"]
+            assert record["location"] == {"status": "unique", "pointer": "/input/0/content",
+                                           "bytes": [0, len(question.encode())]}
+            assert record["request_evidence"]["span_id"] == responses["spanId"]
+            assert len(capture["trace"]["calls"]) == 6
+            assert all("recorded_request" not in call for call in capture["trace"]["calls"])
+            assert get(base, "trace", id=different_trace, user_messages="recent")["user_messages"] == []
+        with server(binary, Path(tmp) / "redacted-user.sqlite") as base:
+            send_traces(base, export(matched, responses))
+            for trace in (matching_trace, responses_trace):
+                snapshot = get(base, "trace", id=trace, user_messages="recent")
+                assert snapshot["user_messages"] == [] and question not in json.dumps(snapshot, ensure_ascii=False)
+
+
+def check_instrumented_schema(binary, browser=False):
+    schema = {"type": "function", "function": {"name": "lookup", "parameters": {
+        "type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"]}}}
+    key = "llm.tools.0.tool.json_schema"
+    declaration = json.dumps(schema)
+    args = "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments"
+
+    def proposal(number, definitions, arguments):
+        sample = call(number)
+        sample["attributes"] = attrs({
+            "openinference.span.kind": "LLM", "llm.model_name": "fixture",
+            "llm.output_messages.0.message.role": "assistant",
+            "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "lookup",
+            args: json.dumps(arguments), **definitions})
+        return sample
+
+    target = proposal(201, {key: declaration}, {})
+    batch = export(target, proposal(202, {key: declaration}, {"sku": "mug"}),
+                   proposal(203, {key: declaration, "llm.tools.1.tool.json_schema": declaration}, {}),
+                   proposal(204, {key: declaration, "llm.tools.1.tool.name": "__REDACTED__"}, {}),
+                   proposal(205, {key: "invalid JSON"}, {}))
+    def genai(number, declaration, request=None):
+        sample = call(number)
+        values = {
+            "gen_ai.operation.name": "chat", "gen_ai.request.model": "genai-fixture",
+            "gen_ai.tool.definitions": json.dumps([declaration]),
+            "gen_ai.output.messages": json.dumps([{"role":"assistant","parts":[
+                {"type":"tool_call","id":"p1","name":"lookup","arguments":{}}]}])}
+        if request is not None:
+            values["a2context.request.body"] = json.dumps(request)
+        sample["attributes"] = attrs(values)
+        return sample
+
+    declared = {"type":"function", **schema["function"]}
+    native = genai(206, declared)
+    invalid = genai(207, {"content": json.dumps(declared)})
+    raw_wins = genai(208, declared, {"messages":[], "tools":[]})
+    with TemporaryDirectory() as tmp:
+        db = Path(tmp) / "instrumented.sqlite"
+        flags = ("--capture-content", "--retain-days", "365")
+        with server(binary, db, *flags) as base:
+            send_traces(base, batch)
+            send_traces(base, batch)
+            result, = get(base, "findings", kind="missing_tool_argument")["rows"]
+            assert result["occurrences"] == 1
+            anchor = result["evidence"]
+            assert anchor["trace_id"] == "otlp:" + target["traceId"]
+            detail = anchor["detail"]
+            assert "request_evidence" not in detail
+            assert detail["definition_evidence"]["field"] == key
+            assert detail["definition_evidence"]["span_id"] == target["spanId"]
+            assert detail["proposal_evidence"]["field"] == args
+            assert detail["check"]["schema_pointer"] == "/function/parameters/required/0"
+            assert detail["check"]["field"] == schema["function"]["parameters"]["required"][0]
+            assert get(base, "health")["coverage"]["with_request"] == 0
+        with sqlite3.connect(db) as con:
+            con.execute("DELETE FROM observations WHERE kind='missing_tool_argument'")
+            con.execute("PRAGMA user_version=41")
+        with server(binary, db, *flags) as base:
+            assert get(base, "findings", kind="missing_tool_argument")["rows"] == [result]
+        with server(binary, db, *flags) as base:
+            genai_batch = export(native, invalid, raw_wins)
+            genai_batch["resourceSpans"][0]["resource"]["attributes"] = attrs({"service.name": "genai-proposals"})
+            send_traces(base, genai_batch)
+            cards = get(base, "findings", kind="missing_tool_argument")["rows"]
+            assert len(cards) == 2 and all(card["occurrences"] == 1 for card in cards)
+            native_card, = [card for card in cards if card["evidence"]["trace_id"] == "otlp:" + native["traceId"]]
+            detail = native_card["evidence"]["detail"]
+            assert detail["definition_evidence"]["field"] == "gen_ai.tool.definitions"
+            assert detail["definition_evidence"]["part_index"] == 0
+            assert detail["check"]["schema_pointer"] == "/parameters/required/0"
+        with sqlite3.connect(db) as con:
+            # Simulate the legacy import that flattened a wrapper around a schema-like string.
+            tid = "otlp:" + invalid["traceId"]
+            old = json.loads(con.execute("SELECT run FROM traces WHERE id=?", (tid,)).fetchone()[0])
+            old["calls"][0]["context"][0]["text"] = json.dumps(declared)
+            con.execute("UPDATE traces SET run=? WHERE id=?", (json.dumps(old),tid))
+            con.execute("DELETE FROM observations WHERE kind='missing_tool_argument'")
+            con.execute("PRAGMA user_version=41")
+        with server(binary, db, *flags) as base:
+            restored = get(base, "findings", kind="missing_tool_argument")["rows"]
+            assert sorted(cards,key=lambda c:c["id"]) == sorted(restored,key=lambda c:c["id"])
+            if browser:
+                script = Path(__file__).with_name("context-claims-browser.mjs")
+                for card in restored:
+                    subprocess.run(["node", script, base, "", "", card["evidence"]["workflow"]], check=True)
+        with server(binary, Path(tmp) / "private.sqlite") as base:
+            send_traces(base, batch)
+            send_traces(base, export(native))
+            assert not get(base, "findings", kind="missing_tool_argument")["rows"]
+
+
 def check(binary, browser=False):
+    check_instrumented_schema(binary, browser)
     offer = {"messages":[QUESTION],"tools":[TOOL]}
     paired = dict(offer, messages=[QUESTION,{"role":"assistant","tool_calls":[
         {"id":"abc","type":"function","function":{"name":"catalog_list","arguments":"{}"}}]},
@@ -178,4 +321,6 @@ def check(binary, browser=False):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve(), "--browser" in sys.argv[2:])
+    binary = Path(sys.argv[1]).resolve()
+    check_user_request_locations(binary)
+    check(binary, "--browser" in sys.argv[2:])

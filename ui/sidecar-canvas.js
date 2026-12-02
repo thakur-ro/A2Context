@@ -1,8 +1,139 @@
 // A question selects a view of scoped evidence. Only captured records supply chart values and destinations.
+function isToolReferenceQuestion(question) {
+  return /\btool[- ](?:result[- ]?)?reference score\b/i.test(question);
+}
+
+function isToolDeliveryQuestion(question) {
+  return /\btool[- ](?:result[- ]?)?(?:delivery|handoff) coverage\b/i.test(question);
+}
+
+function toolDeliveryEvidence(coverage, inspectCall) {
+  return {
+    title:"Tool delivery coverage",
+    description:"Checks for an exact tool result in the first later recorded request in the same conversation. Native tool results and supported chat text both count.",
+    sections:[{
+      title:coverage.paired_executions ? "Exact receipts for " + coverage.witnessed_executions + " of " +
+        plural(coverage.paired_executions,"paired execution") : "No eligible executions",
+      lines:[
+        plural(coverage.unresolved_executions,"paired execution") + " with delivery unverified",
+        coverage.eligible_traces ? coverage.fully_witnessed_traces + " of " + plural(coverage.eligible_traces,"eligible trace") +
+          " with every delivery verified" : "No eligible traces",
+        plural(coverage.captured_traces,"recorded trace"),
+      ],
+    },{
+      title:"Outside the execution count",
+      lines:[
+        plural(coverage.executions_without_later_request,"execution") + " without a later recorded request",
+        plural(coverage.unordered_executions,"execution") + " with ambiguous timing",
+        plural(coverage.over_limit_traces,"trace") + " above the inspection limit",
+      ],
+    }, ...coverage.examples.map((row,i) => ({title:"Receipt " + (i+1),
+      lines:[], action:"Inspect receiving call", onAction:() => inspectCall(row,i+1),
+    }))],
+  };
+}
+
+function toolReferenceEvidence(score, inspectCall) {
+  const percent = value => value.toLocaleString(undefined,{maximumFractionDigits:1}) + "%";
+  const assessed = score.clear + score.affected;
+  const known = assessed + score.unresolved;
+  return {
+    title:assessed ? percent(score.pass_pct) + " of assessable traces passed" : "Insufficient evidence",
+    description:"Checks whether each captured tool result refers to one earlier invocation in the request. History stored by the provider can leave a trace unresolved. Each recorded trace counts once.",
+    sections:[{
+      title:known ? percent(score.coverage_pct) + " of known eligible traces assessed" : "No known eligible traces",
+      lines:[
+        score.clear + " passed · " + score.affected + " affected · " + score.unresolved + " unresolved",
+        score.unknown_applicability + " traces with unknown eligibility · " + score.outside + " outside this check",
+        ...(known ? ["Pass rate across all known eligible traces, allowing for missing evidence: " +
+          percent(score.lower_pct) + " to " + percent(score.upper_pct)] : []),
+      ],
+    }, ...score.examples.map((row,i) => ({title:"Call " + (i+1),
+      lines:["Inspect the tool-result reference at " + row.pointer], action:"Inspect call", onAction:() => inspectCall(row,i+1),
+    }))],
+  };
+}
+
+function toolArgumentSections(handoffs = []) {
+  const states = {
+    matched:"Captured proposal and execution arguments match.",
+    changed:"Captured proposal and execution arguments differ.",
+    invocation_unobserved:"The proposal has no captured invocation ID.",
+    execution_unobserved:"No execution was linked to this proposal.",
+    ambiguous_link:"The proposal and execution could not be linked unambiguously.",
+    arguments_unavailable:"An execution was linked. Comparable arguments are unavailable.",
+  };
+  const position = evidence => [evidence.span_id,evidence.field,
+    evidence.message_index != null && "message " + evidence.message_index,
+    evidence.part_index != null && "part " + evidence.part_index].filter(Boolean).join(" / ");
+  return handoffs.map(row => ({title:"Tool arguments · " + row.tool,lines:[
+    states[row.status],
+    ...(row.changed_fields.length ? ["Changed fields · " + row.changed_fields.join(", ")] : []),
+    "Proposal · " + position(row.proposal),
+    ...(row.execution ? ["Execution · " + position(row.execution)] : row.execution_call ? ["Execution span · " + row.execution_call] : []),
+    ...(row.binding ? [
+      "Handler received · " + (row.binding.received.join(", ") || "No arguments"),
+      ...(row.binding.ignored.length ? ["Ignored by the tool · " + row.binding.ignored.join(", ")] : []),
+      "Tool binding receipt · " + position(row.binding.evidence),
+    ] : []),
+  ]}));
+}
+
+function renderedToolSections(results = []) {
+  const location = row => row.pointer + " · UTF-8 bytes " + row.bytes.join("–");
+  return results.map(row => ({title:"Tool result in chat text · " + row.tool,lines:[
+    "Invocation " + row.invocation + " · " + location(row.history),
+    "Returned text · " + location(row.received),
+    "Recorded execution · " + row.execution + " / " + row.execution_evidence.field,
+  ]}));
+}
+
+function toolReceiptSections(capture) {
+  return [
+    ...(capture?.native_tool_results || []).map(row => ({
+      title:"Tool result in the provider request · " + row.tool,
+      lines:[row.received.pointer,"Recorded execution · " + row.execution + " / " + row.execution_evidence.field],
+    })),
+    ...renderedToolSections(capture?.rendered_tool_results),
+  ];
+}
+
 function proposalFieldNames(check) {
   const names = check.supplied_fields.map(name => JSON.stringify(name));
   if (check.supplied_count > names.length) names.push("and " + (check.supplied_count - names.length) + " more");
   return names.join(", ") || "Empty object";
+}
+
+function newerRecordSections(detail, inspect) {
+  const sections = [detail.current,detail.peer].map((receipt,i) => {
+    const r = receipt.record;
+    return {title:i ? "Seen in the earlier conversation" : "Returned for this question",
+      lines:[r.date + " · " + r.measurement + " " + r.value,r.document,r.pointer + " · UTF-8 bytes " + r.bytes.join("–")],
+      ...(inspect ? {action:i ? "Inspect earlier input" : "Inspect current input",onAction:() => inspect(i+1)} : {})};
+  });
+  sections.unshift({title:"Requested observation",lines:[detail.current.record.question,
+    ...(detail.ceiling ? ["Latest eligible date · " + detail.ceiling] : [])]});
+  return sections;
+}
+
+function repeatedToolErrorSections(d) {
+  const receipt = (title, attempt) => ({title,lines:[attempt.invocation,attempt.arguments_pointer,attempt.result_pointer]});
+  return [
+    {title:d.tool,lines:[JSON.stringify(d.arguments),d.result]},
+    receipt("Earlier attempt",d.earlier),receipt("Repeated attempt",d.latest),
+    {title:"Between the results",lines:[plural(d.user_messages_between,"user message") + " · " + plural(d.tool_results_between,"other tool result"),
+      ...(d.last_user?.text ? [d.last_user.text,d.last_user.pointer] : [])]},
+    ...(d.following ? [{title:d.following.kind === "tool_call" ? "The model then proposed" : "The model then replied",
+      lines:[...(d.following.kind === "tool_call" ? [d.following.label] : []),...(d.following.text ? [d.following.text] : [])]}] : []),
+  ];
+}
+
+function citationPassageSections(d) {
+  const source = (title,p) => ({title,lines:[p.id, p.excerpt, p.pointer + " · UTF-8 bytes " + p.bytes.join("–")]});
+  return [source("Cited passage " + d.cited.number,d.cited),
+    {...source("Matching passage " + d.located.number,d.located),lines:[
+      "Matched wording: “" + d.source_phrase + "”", d.located.id, d.located.excerpt, d.located.pointer + " · UTF-8 bytes " + d.source_phrase_bytes.join("–")]},
+    {title:"Citation in the reply",lines:["[" + d.cited.number + "] · UTF-8 bytes " + d.citation_bytes.join("–")]}];
 }
 
 function referenceLinkSections(detail) {
@@ -18,11 +149,48 @@ function referenceLinkSections(detail) {
   ];
 }
 
+function passageExperimentSections(detail, trace, call, status) {
+  if (!detail.experiment) return [];
+  if (!detail.replays) return [{title:"Replay coverage",lines:["The capture does not identify the editable input message."]}];
+  const design = detail.experiment;
+  const section = design.section === "marked_example" ? "the marked example" : design.section === "shared_line" ? "the shared line" : "the matched wording";
+  const sections = (detail.replays || []).map(measurement => {
+    const counts = arm => arm.matched + " of " + arm.completed + " completed replies, " +
+      (arm.attempted - arm.completed) + " incomplete.";
+    return {title:"What changed when the runner removed " + section,lines:[
+      "Checked for “" + design.target + "” in each reply.",
+      "Original request · " + counts(measurement.baseline),
+      "Edited request · " + counts(measurement.edited),
+      "Runner · " + measurement.runner,
+    ]};
+  });
+  for (const trial of detail.wording_replays || []) {
+    sections.push({title:"Earlier test of the matched words alone",lines:[
+      "Original request · " + trial.baseline.matched + " of " + trial.baseline.completed + " completed replies contained the wording.",
+      "Edited request · " + trial.edited.matched + " of " + trial.edited.completed + " completed replies contained it."
+    ]});
+  }
+  sections.push({title:"Test the passage",lines:[
+    ...(design.removed_line ? ["Line removed in this test: “" + design.removed_line + "”"] : []),
+    "Remove " + section + " from the captured prompt and count how often the wording returns.",
+    "The file contains this trace and its captured request. Running the plan takes three original and three edited samples.",
+    "Check the answers themselves for accuracy and paraphrases.",
+  ],action:"Download replay plan",onAction:async () => {
+    try {
+      const plan = await api("shared-passage-plan",{trace,call});
+      downloadJson("shared-passage-plan.json",plan);
+    } catch(err) {
+      status.textContent = err.message;
+    }
+  }});
+  return sections;
+}
+
 function identifierSections(detail) {
   return detail.matches.map(match => {
     const pointer = "/messages/" + match.message + "/content";
-    return {title:match.key, lines:[
-      match.input_excerpt,
+    return {title:match.reply_excerpt ? "Wording shared by the prompt and reply" : match.key, lines:[
+      ...(match.reply_excerpt ? ["In the prompt · " + match.input_excerpt, "In the reply · " + match.reply_excerpt] : [match.input_excerpt]),
       "Current input · " + pointer + " · UTF-8 bytes " + match.input_bytes.join("–"),
       "Earlier input · " + pointer + " · UTF-8 bytes " + match.peer_bytes.join("–"),
       "Reply · " + detail.decision + " · UTF-8 bytes " + match.output_bytes.join("–"),
@@ -30,12 +198,33 @@ function identifierSections(detail) {
   });
 }
 
-function proposalSections(detail) {
+function proposalSections(detail, inspectLater, inspectFailure) {
   const check = detail.check;
-  const sections = [
+  const sections = check.keyword ? [
+    {title:"Advertised bound",lines:[detail.request_evidence.field,check.schema_pointer + " = " + check.limit]},
+    {title:"Proposed argument",lines:[check.argument_pointer + " = " + check.value,detail.decision]},
+  ] : [
     {title:"Required by " + detail.tool,lines:[check.argument_pointer,check.schema_pointer]},
     {title:"Fields supplied in the proposal",lines:[proposalFieldNames(check),detail.decision]},
   ];
+  if (detail.definition_evidence) {
+    const {field, part_index: index} = detail.definition_evidence;
+    sections[0].lines.unshift(index == null ? field : field + "[" + index + "]");
+  }
+  if (detail.linked_failure) {
+    const failure = detail.linked_failure;
+    const [execution,...followup] = toolErrorSections(failure);
+    sections.push({title:"Linked execution reported an error",lines:[...execution.lines,
+      failure.invocation + " · " + failure.executed_arguments.field],
+      ...(inspectFailure ? {action:"Inspect failed execution",onAction:inspectFailure} : {})},...followup);
+  }
+  const later = detail.later_proposal;
+  if (later) {
+    const execution = later.execution;
+    const status = execution ? {ok:"The execution span reported OK.",error:"The execution span reported an error.",unreported:"The execution span did not report a status."}[execution.status] : "Execution outcome unknown.";
+    sections.push({title:"Later proposal under the same schema",lines:["The later proposal supplied " + check.argument_pointer + ".",status],
+      ...(inspectLater ? {action:"Inspect later proposal",onAction:inspectLater} : {})});
+  }
   if (check.other_declarations?.length) sections.push({
     title:"Also declared on another tool",
     lines:check.other_declarations.map(row => JSON.stringify(row.field) + " on " + row.tool + " · " + row.pointer),
@@ -43,12 +232,28 @@ function proposalSections(detail) {
   return sections;
 }
 
+function toolCountComparison({original,edited,pointer,trials}) {
+  const surface = A2ContextA2UI.evidenceSections("tool-proposal-count",{
+    title:"Tool proposals per trial",
+    sections:[{title:"Original request",lines:[plural(original,"tool proposal")]},
+      {title:"One source edited",lines:[plural(edited,"tool proposal"),pointer]}],
+  });
+  surface.className = "canvas-result canvas-evidence-sections";
+  return element("div",{},surface,
+    element("p",{className:"label",text:plural(trials,"trial") + " per condition. The runner recorded tool proposals without executing them."}));
+}
+
+function showInRecommendations({evidence:{detail}}) {
+  return detail.effect_pp !== 0 || (detail.match_rule?.kind !== "tool_count" &&
+    (detail.edit !== "individual" || detail.response_pair?.changed));
+}
+
 function canvasRecord(card, filters = scope) {
   const { detail, trace_id: trace, call_id: call } = card.evidence;
   const dispatch = detail.sandbox_dispatch;
   const state = value => typeof value === "string" ? value.replaceAll("_", " ") : JSON.stringify(value);
   const target = dispatch?.states.find(row => row.key === dispatch.target);
-  const title = findingTitle(card.kind, detail);
+  const title = recommendationTitle(card);
   const facts = { id:card.id, title, kind:kindLabels[card.kind], conversations:card.threads,
     observations:card.occurrences, example:card.evidence.thread, sources:detail.sources.map(sourceName), next:card.action.next };
   let map;
@@ -63,7 +268,23 @@ function canvasRecord(card, filters = scope) {
     ] };
     facts.observed = "Without the check, " + target.key + " ended in “" + state(target.without_guard) + "”. With the check, it " +
       (target.before === target.with_guard ? "stayed" : "ended") + " in “" + state(target.with_guard) + "”.";
-  } else if (card.kind === "reference_link") {
+  } else if (card.kind === "tool_choice") {
+    facts.observed = findingDetail(card.kind,detail);
+  } else if (card.kind === "tool_error") {
+    facts.observed = findingDetail(card.kind,detail);
+    map = {root:detail.tool || "Tool execution", arms:toolErrorSections(detail).map(section =>
+      ({label:section.title,value:section.lines.join(" · ")}))};
+  } else if (card.kind === "shared_passage") {
+    const result = detail.replays?.[0];
+    facts.observed = findingDetail(card.kind,detail);
+    if (result) {
+      const rate = arm => arm.matched + " of " + arm.completed + " completed replies";
+      map = {root:"Replies containing “" + detail.experiment.target + "”",arms:[
+        {label:"Original request",value:rate(result.baseline)},
+        {label:"Edited request",value:rate(result.edited)},
+      ]};
+    }
+  } else if (card.kind === "reference_link" || card.kind === "citation_passage") {
     facts.observed = findingDetail(card.kind,detail);
   } else if (card.kind === "missing_tool_argument") {
     facts.observed = findingDetail(card.kind,detail);
@@ -105,10 +326,29 @@ function canvasRecord(card, filters = scope) {
       {label:"One source edited",value:tokenProbability(selected.edited)}]};
     facts.observed = findingDetail(card.kind, detail);
   } else if (card.kind === "candidate") {
-    map = {root:detail.alternatives.map(entry => entry.id).join(" vs ") + " at a fixed prefix",arms:[
-      {label:"Original request",value:signed(detail.baseline) + " log odds"},
-      {label:"One source edited",value:signed(detail.edited) + " log odds"}]};
-    facts.observed = findingDetail(card.kind, detail);
+    const position = detail.prefix ? "After " + JSON.stringify(boundedExcerpt(detail.prefix,120)) : "At the start of the answer";
+    const hasProbabilities = detail.baseline_log_probs && detail.edited_log_probs;
+    const location = candidateLocation(detail);
+    map = {root:hasProbabilities ? position : detail.alternatives.map(choice => choice.id).join(" vs ") + " · " + position,arms:[
+      {label:"Original request",value:candidateReadout(detail.alternatives,detail.baseline_log_probs,detail.baseline)},
+      {label:"One source edited",value:candidateReadout(detail.alternatives,detail.edited_log_probs,detail.edited),detail:location}]};
+    facts.observed = hasProbabilities
+      ? detail.model + " · Probability of starting with each continuation at this position."
+      : findingDetail(card.kind, detail);
+  } else if (detail.catalog_order) {
+    facts.observed = findingDetail(card.kind,detail);
+  } else if (detail.tool_record_order) {
+    const order = detail.tool_record_order;
+    facts.observed = order.question;
+    map = {root:order.tool,arms:[{label:"Original order",value:"$" + order.original},
+      {label:"Reversed order",value:"$" + order.reversed}]};
+  } else if (detail.retrieval_order) {
+    const order = detail.retrieval_order;
+    facts.observed = order.question;
+    map = {root:"Same records in both orders",arms:[
+      {label:"Original order",value:String(order.original)}, {label:"Reversed order",value:String(order.reversed)}]};
+  } else if (detail.tool_count_change) {
+    facts.observed = findingDetail(card.kind,detail);
   } else if (detail.response_pair?.original && detail.response_pair?.edited) {
     const pair = detail.response_pair;
     const preview = trial => [trial.label,trial.outcome_preview].filter(Boolean).join(" · ").slice(0,360) || "Output unavailable";
@@ -117,22 +357,41 @@ function canvasRecord(card, filters = scope) {
     facts.observed = pair.changed ? "The recorded proposals differed after this edit." : "Both requests produced the same proposal.";
   } else if (detail.measurement?.baseline && detail.measurement?.variant) {
     const measured = arm => arm.completed ? arm.matched + " of " + plural(arm.completed,"completed trial") + " matched" : "No completed trials";
-    map = {root:"Match to the recorded outcome",arms:[
+    map = {root:measuredToolArgument(detail) || "Match to the recorded outcome",arms:[
       {label:"Original request",value:measured(detail.measurement.baseline)},
       {label:"Edited request",value:measured(detail.measurement.variant)}]};
     facts.observed = findingDetail(card.kind, detail);
   } else {
-    facts.observed = findingDetail(card.kind, detail);
+    facts.observed = recommendationObservation(card);
   }
   if (map) facts.map = map;
-  return { facts, filters, trend:card.trend, capture:{trace,call,workflow:card.evidence.workflow,thread:card.evidence.thread_key,sources:detail.sources.map(source => source.id)},
+  return { facts, filters, showInRecommendations:showInRecommendations(card), trend:card.trend,
+    capture:{trace,call,workflow:card.evidence.workflow,thread:card.evidence.thread_key,sources:detail.sources.map(source => source.id)},
     dispatch:!!target, receipt:target ? dispatch : null, report:detail.report_id,
     capability:card.kind === "capability_claim" ? {claim:detail,example:card.discovery_example} : null,
-    sharedIdentifiers:card.kind === "shared_identifier" ? detail : null,
+    sharedText:["shared_identifier","shared_passage"].includes(card.kind) ? detail : null,
+    chatCompletion:["tool_choice","empty_completion","inference_error","workflow_error","output_limit","tool_dispatch_limit"].includes(card.kind) ? detail : null,
+    promptProcessing:detail.prompt_processing,
+    finishEvidence:detail.finish_evidence,
+    toolError:card.kind === "tool_error" ? detail : null,
+    toolFollowups:card.tool_followups,
+    newerRecord:card.kind === "newer_record" ? detail : null,
+    repeatedToolError:card.kind === "repeated_tool_error" ? detail : null,
+    citationPassage:card.kind === "citation_passage" ? detail : null,
     referenceLinks:card.kind === "reference_link" ? detail : null,
-    missingArgument:card.kind === "missing_tool_argument" ? detail : null,
+    quantity:card.kind === "missing_quantity" ? detail.claim : null, catalogOrder:detail.catalog_order, toolOrder:detail.tool_record_order, quoteChecks:card.quote_checks,
+    valueEdit:detail.value_edit, toolCountChange:detail.tool_count_change, expansion:detail.retrieval_expansion, retrievalOrder:detail.retrieval_order, passageEdit:(detail.passage_order || detail.passage_omission) && detail,
+    answerField:card.kind === "answer_field" ? detail : null,
+    scopedObservation:card.kind === "scoped_observation" ? detail : null,
+    checkedAnswer:card.kind === "answer_check" ? detail : null,
+    retrievalSlot:card.kind === "retrieval_slot" ? detail : null,
+    sqliteColumn:card.kind === "sqlite_column" ? detail : null,
+    argumentMapping:card.kind === "argument_mapping" ? detail : null,
+    argumentExample:card.kind === "argument_example" ? detail : null,
+    argumentCheck:["missing_tool_argument","tool_argument_bound"].includes(card.kind) ? detail : null,
     citation:card.kind === "example_citation" ? detail : null,
     proposal:detail.response_pair?.original && detail.response_pair.edited ? detail.response_pair : null,
+    candidateFragment:card.kind === "candidate" && detail.operation === "replace_text_fragment" ? detail : null,
     tokenCard:card.kind === "token" ? card : null,
     duplicate:card.kind === "duplicate" ? {trace,call,sources:detail.sources.map(source => source.id)} : null };
 }
@@ -172,14 +431,16 @@ function comparisonKind(question) {
   return kinds.length === 1 ? kinds[0][0] : null;
 }
 
+const repeatedInputQuestion = /\b(?:repeat\w* (?:inputs?|messages?|dialogue)|(?:inputs?|messages?|dialogue) (?:were |was |are |is )?repeat\w*|(?:exact )?repetitions?|duplicat\w*|redundan\w*)\b/i;
+
 function canvasAnswer(question, records, previous) {
   const q = question.toLowerCase();
-  const repeatedInputs = /\b(repeat\w* inputs?|inputs? (?:were |are )?repeat\w*)\b/.test(q);
+  const repeatedInputs = repeatedInputQuestion.test(q);
   const choices = [
     [/\b(missing|unconfirmed|capture gap)\b/, r => r.facts.kind === kindLabels.source_gap],
     [/\b(dispatch|guard|sandbox|write|writes|enforce)\b/, r => r.dispatch],
     [/\b(conflict\w*|disagree\w*|contradict\w*)\b/, r => r.facts.kind === kindLabels.conflict],
-    [/\b(duplicat\w*|redundan\w*|repetition|repeat\w* inputs?|inputs? (?:were |are )?repeat\w*)\b/, r => r.facts.kind === kindLabels.duplicate],
+    [repeatedInputQuestion, r => r.facts.kind === kindLabels.duplicate],
   ];
   const kinds = choices.filter(([pattern]) => pattern.test(q));
   const byKind = kinds.length === 1 ? kinds[0] : null;
@@ -246,6 +507,10 @@ function betweenCopies(context, copies) {
 function boundedExcerpt(text, limit = 240) {
   const characters = [...text.slice(0,2*(limit+1))];
   return characters.slice(0,limit).join("") + (characters.length > limit ? "…" : "");
+}
+
+function changedRangeText({excerpt,truncated}) {
+  return excerpt ? excerpt + (truncated ? "…" : "") : "No text in this range";
 }
 
 async function partnerAnswer(model, question, records, history, previous, signal) {
@@ -327,7 +592,7 @@ function activityLines({user,outputs}, prior) {
   return lines;
 }
 
-function investigationCanvas(impact, page, models) {
+function investigationCanvas(impact, page, models, initialCard) {
   const home = element("div", {className:"canvas-home"});
   const heading = byId("title");
   const input = element("input", {type:"text", maxlength:1200, required:"", placeholder:"Ask about this workflow…", "aria-label":"Question about workflow evidence"});
@@ -338,14 +603,15 @@ function investigationCanvas(impact, page, models) {
   const send = element("button",{type:"submit","aria-label":"Ask question",text:"↑"});
   const form = element("form",{className:"canvas-composer"}, input, picker, send);
   const suggestions = element("div",{className:"canvas-prompts","aria-label":"Suggested questions"});
-  const lead = element("div",{className:"canvas-lead"});
+  const lead = element("div",{className:"canvas-lead",tabindex:"-1"});
+  const back = element("button",{className:"canvas-back",type:"button",hidden:"",text:"Back to recommendations"});
   const output = element("section",{className:"canvas-answer",tabindex:"-1","aria-live":"polite","aria-label":"Answer canvas"});
   const past = element("details",{className:"canvas-history"});
   const status = element("p",{className:"canvas-status",role:"status"});
   const invitation = element("h2",{className:"canvas-invitation",text:"What would you like to investigate?"});
   const themes = element("div",{className:"canvas-themes"});
   const userLabel = element("p",{className:"canvas-scope-name"});
-  home.append(userLabel,lead,past,output,invitation,form,suggestions,status,themes);
+  home.append(userLabel,lead,back,past,output,invitation,form,suggestions,status,themes);
   let loadedPage = page, currentTotal = impact.recommendations;
   let currentImpact = impact;
   let records = [], history = [], previous, active, moreEvidence = false;
@@ -386,6 +652,8 @@ function investigationCanvas(impact, page, models) {
     window.history.replaceState(null,"",url({},scope));
     workflowNavigation(scope.workflow);
     home.nextElementSibling?.remove();
+    const guidance = !next.rows.length && missingReplyGuidance(health.coverage);
+    if (guidance) home.after(guidance);
     labelUser();
     previous = activity = comparison = nearby = measurements = experiments = null;
     visibleCalls = [];
@@ -414,25 +682,43 @@ function investigationCanvas(impact, page, models) {
     remember(question,null,"themes","Checked recurring finding types for " + title + ".");
   }
 
+  function renderRecommendationFeed() {
+    const workflow = scope.workflow;
+    const visible = records.filter(record => record.showInRecommendations).slice(0,3);
+    const recommended = visible[0];
+    const more = records.length > visible.length || moreEvidence ? link("See all recorded findings",url({cards:1})) : null;
+    if (recommended) {
+      const feed = A2ContextA2UI.evidenceSections("recorded-recommendations",{title:"Recommendations",sections:visible.map(record => ({
+        title:record.facts.title,
+        lines:[!workflow && record.capture.workflow && workflowName(record.capture.workflow),
+          record.facts.observed,record.facts.next].filter(Boolean),
+        action:record.tokenCard ? "Show token positions" : "Investigate",
+        onAction:() => ask(record.tokenCard ? "Show the token-position diagram" : record.facts.title,record),
+      }))});
+      feed.className = "canvas-result canvas-evidence-sections recommendation-feed";
+      lead.replaceChildren(element("section",{"aria-label":"Recommendations"},feed,more));
+    } else {
+      const message = currentImpact.captured_conversations ? "No recommendations from the captured activity." : "No workflow activity has been captured here yet.";
+      lead.replaceChildren(element("section",{"aria-label":"Recommendations"},element("p",{className:"empty",text:message}),more));
+    }
+    return recommended;
+  }
+
   function showBriefing() {
     labelUser();
     const workflow = scope.workflow;
     heading.textContent = workflow ? workflowName(workflow) : "Welcome to A2Context";
     input.placeholder = workflow ? "Ask about " + workflowName(workflow) + "…" : "Ask about any recorded workflow…";
     home.classList.toggle("workflow-home",Boolean(workflow));
-    home.insertBefore(lead,workflow ? past : themes);
-    const metrics = [{value:currentImpact.captured_conversations.toLocaleString(),label:"Conversations captured"},
-        {value:currentImpact.conversations.toLocaleString(),label:"With findings"},
-        {value:currentImpact.recommendations.toLocaleString(),label:"Finding groups"}];
-    const recommended = records[0];
-    lead.replaceChildren(workflow ? A2ContextA2UI.workflowBriefing({metrics,recommendation:recommended && {
-      title:recommended.facts.title,summary:recommended.facts.next,
-    }},() => recommended.tokenCard ? ask("Show the token-position diagram") : ask(recommended.facts.title,recommended)) : A2ContextA2UI.briefing({metrics}));
+    home.insertBefore(lead,records.length || workflow ? back : themes);
+    const recommended = renderRecommendationFeed();
     home.classList.remove("has-answer");
-    invitation.hidden = !!workflow;
+    invitation.hidden = Boolean(workflow || recommended);
     themes.replaceChildren(...(!workflow && currentImpact.themes?.length ? [themeChart(currentImpact)] : []));
     lead.hidden = false;
+    back.hidden = true;
     const questions = [];
+    if (workflow && currentImpact.search_results?.empty) questions.push("Check empty searches");
     if (workflow && currentImpact.themes?.some(theme => theme.kind === "token")) questions.push("Show the token-position diagram");
     if (records.some(record => record.facts.kind === kindLabels.conflict) && !(workflow && recommended?.facts.kind === kindLabels.conflict)) questions.push("Which instructions disagreed?");
     if (records.some(record => record.dispatch) && !(workflow && recommended?.dispatch)) questions.push("What changed at dispatch?");
@@ -444,6 +730,22 @@ function investigationCanvas(impact, page, models) {
     if (!questions.length) questions.push("How do I connect my workflow?");
     suggest(questions.slice(0,3));
   }
+
+  function openAnswer() {
+    home.classList.add("has-answer");
+    status.after(lead);
+    const hasFindings = records.length > 0 || moreEvidence;
+    lead.hidden = back.hidden = !hasFindings;
+  }
+
+  back.addEventListener("click", () => {
+    active?.abort();
+    output.replaceChildren();
+    output.removeAttribute("aria-busy");
+    status.textContent = "";
+    showBriefing();
+    lead.focus();
+  });
 
   function prompt(label, onClick) {
     const button = element("button",{type:"button",text:label});
@@ -665,29 +967,45 @@ function investigationCanvas(impact, page, models) {
     return true;
   }
 
+  async function showSearchResults(question, filters, signal) {
+    const counts = await api("search-results",filters);
+    if (signal.aborted) return;
+    const measured = counts.empty + counts.nonempty;
+    const title = measured ? counts.empty + " of " + plural(measured,"measured search call") + " returned no documents" : "No search reported a result count";
+    const sections = [{title:"Capture coverage",lines:[plural(counts.unknown,"additional search call") + " with an unknown result count."]}];
+    if (counts.empty) sections.push({title:"What to try",lines:[
+      "Search for a passage known to be indexed for this user, keeping the same filters.",
+      "If that also returns nothing, inspect indexing and access. If it finds documents, compare how the original query was matched."
+    ]});
+    visibleCalls = counts.examples.map((row,i) => ({row,number:i+1}));
+    for (const {row,number} of visibleCalls) sections.push({title:"Search " + number,lines:["Reported zero documents in " + row.field],
+      action:"Inspect search",onAction:() => ask("Show call " + number)});
+    previous = activity = comparison = null;
+    evidenceSections("search-results",title,"Each recorded retrieval call counts once.",sections);
+    remember(question,null,"search-results",title);
+    suggest(visibleCalls.length ? ["Show call 1"] : ["Show recorded activity"]);
+  }
+
   async function showToolReferenceScore(question, filters, signal) {
     const score = await api("tool-reference-score", filters);
     if (signal.aborted) return;
-    const percent = value => value.toLocaleString(undefined,{maximumFractionDigits:1}) + "%";
-    const assessed = score.clear + score.affected;
-    const known = assessed + score.unresolved;
-    const headline = assessed ? percent(score.pass_pct) + " of assessable traces passed" : "Insufficient evidence";
-    const coverage = known ? percent(score.coverage_pct) + " of known eligible traces assessed" : "No known eligible traces";
-    const sections = [{title:coverage,lines:[
-      score.clear + " passed · " + score.affected + " affected · " + score.unresolved + " unresolved",
-      score.unknown_applicability + " traces with unknown eligibility · " + score.outside + " outside this check",
-      ...(known ? ["Pass rate across all known eligible traces, allowing for missing evidence: " +
-        percent(score.lower_pct) + " to " + percent(score.upper_pct)] : []),
-    ]}];
     previous = activity = comparison = null;
     visibleCalls = score.examples.map((row,i) => ({row,number:i+1,filters}));
-    for (const {row,number} of visibleCalls) sections.push({title:"Call " + number,lines:[
-      "Inspect the tool-result reference at " + row.pointer,
-    ],action:"Inspect call",onAction:() => ask("Show call " + number)});
-    evidenceSections("tool-reference-score",headline,
-      "Tool-result references · Each tool message in the captured chat request needs one earlier assistant invocation with the same ID. Each recorded trace counts once.",sections);
-    remember(question,null,"tool-reference-score",headline);
+    const {title,description,sections} = toolReferenceEvidence(score, (_row,number) => ask("Show call " + number));
+    evidenceSections("tool-reference-score",title,description,sections);
+    remember(question,null,"tool-reference-score",title);
     suggest(visibleCalls.length ? ["Show call 1"] : ["Show recorded activity"]);
+  }
+
+  async function showToolDeliveryCoverage(question, filters, signal) {
+    const coverage = await api("tool-delivery-coverage", filters);
+    if (signal.aborted) return;
+    previous = activity = comparison = null;
+    visibleCalls = coverage.examples.map((row,i) => ({row,number:i+1,filters}));
+    const {title,description,sections} = toolDeliveryEvidence(coverage, (_row,number) => ask("Show call " + number));
+    evidenceSections("tool-delivery-coverage",title,description,sections);
+    remember(question,null,"tool-delivery-coverage",title);
+    suggest([]);
   }
 
   async function showCall(ref, signal) {
@@ -701,7 +1019,68 @@ function investigationCanvas(impact, page, models) {
     const sections = inputs.slice(0,5).map(item => ({
       title:sourceName(item),lines:[item.role,item.evidence.field,boundedExcerpt(item.text,360)].filter(Boolean),
     }));
+    sections.unshift(...toolArgumentSections(captured?.tool_argument_handoffs), ...toolReceiptSections(captured));
+    if (evidence?.retrieval) {
+      const count = evidence.retrieval.reported_count;
+      sections.push({title:"Search result", lines:count
+        ? ["The retriever reported " + plural(count.value,"document") + ".", count.evidence.field]
+        : ["The total number of documents returned is unknown."]});
+    }
+    if (ref.row.datedRecord && evidence) {
+      const receipt = ref.row.datedRecord;
+      const source = captured.trace.calls.find(c => c.id === receipt.retrieval);
+      const doc = source?.retrieval?.documents.find(d => d.document_identity?.id === receipt.document);
+      const question = source?.context.find(item => item.kind === "retrieval_query");
+      if (doc?.text && question?.text) sections.unshift(
+        {title:"User question",lines:[question.text,receipt.question_pointer]},
+        {title:receipt.document,lines:[doc.text,receipt.pointer + " · UTF-8 bytes " + receipt.bytes.join("–")]},
+      );
+    }
     if (lines.length) sections.unshift({title:"Captured activity",lines});
+    const retrieval = captured?.retrieval_evidence;
+    const changes = (retrieval?.delivered_documents || []).filter(document => document.change);
+    for (const document of changes.slice(0,3).reverse()) {
+      const {retrieved,request} = document.change;
+      sections.unshift({title:"Changed before delivery · " + document.document_identity, lines:[
+        "Retrieved · " + document.retrieval_call + " · " + document.retrieval_evidence.field +
+          " · UTF-8 bytes " + retrieved.bytes.join("–"),
+        changedRangeText(retrieved),
+        "Provider request · " + document.request_location.pointer + " · UTF-8 bytes " + request.bytes.join("–"),
+        changedRangeText(request),
+      ]});
+    }
+    if (retrieval?.sources.length || retrieval?.unordered_retrievals) {
+      const states = {
+        multiple:"Appears more than once", no_literal_match:"No exact match in captured text fields",
+        source_unavailable:"Source text unavailable", request_unavailable:"Request unavailable",
+        request_too_large:"Request exceeds the size limit", no_supported_fields:"No supported request text fields",
+      };
+      const locations = retrieval.sources.map(({retrieval_call,item,location}) => {
+        const origin = captured.trace.calls.find(c => c.id === retrieval_call);
+        const doc = origin?.retrieval?.documents.find(d => d.id === item);
+        const label = doc?.document_identity?.id || (doc ? item : "Retrieval query");
+        const rendered = changes.find(d => d.retrieval_call === retrieval_call && d.retrieval_item === item);
+        if (rendered) {
+          return label + " · Rendered text · " + rendered.request_location.pointer +
+            " · UTF-8 bytes " + rendered.request_location.bytes.join("–");
+        }
+        if (location.status === "quoted_list_match") {
+          return label + " · Escaped in a quoted list · " + location.pointer + " · Received UTF-8 bytes " + location.bytes.join("–");
+        }
+        if (location.status === "json_content_match") {
+          return label + " · JSON string · " + location.pointer + " · Received UTF-8 bytes " + location.bytes.join("–");
+        }
+        if (location.status === "html_entity_match") {
+          return label + " · HTML-escaped text · " + location.pointer + " · Received UTF-8 bytes " + location.bytes.join("–");
+        }
+        return label + " · " + (location.status === "unique" ?
+          location.pointer + " · UTF-8 bytes " + location.bytes.join("–") : states[location.status]);
+      });
+      if (changes.length > 3) locations.push("Showing byte comparisons for 3 of " + plural(changes.length,"changed document"));
+      if (retrieval.unordered_retrievals) locations.push("Could not establish timing for " + plural(retrieval.unordered_retrievals,"retrieval"));
+      if (retrieval.source_limit_reached) locations.push("Showing the first " + retrieval.sources.length + " sources.");
+      sections.push({title:"Retrieved text in this request",lines:locations});
+    }
     const issue = captured?.tool_reference_issue;
     const citation = captured?.findings.find(row => row.call_id === call && row.kind === "example_citation")?.detail;
     if (citation) sections.unshift({title:"Citation from the formatting example",lines:[
@@ -715,19 +1094,21 @@ function investigationCanvas(impact, page, models) {
       sections.unshift({title:match.key,lines:["Earlier input · /messages/" + match.message + "/content · UTF-8 bytes " + match.peer_bytes.join("–")]});
     }
     for (const finding of captured?.findings || []) {
-      if (finding.call_id === call && finding.kind === "shared_identifier") sections.unshift(...identifierSections(finding.detail));
+      if (finding.call_id === call && ["shared_identifier","shared_passage"].includes(finding.kind)) sections.unshift(...identifierSections(finding.detail));
       if (finding.call_id === call && finding.kind === "reference_link") sections.unshift(...referenceLinkSections(finding.detail));
-      if (finding.call_id === call && finding.kind === "missing_tool_argument") sections.unshift(...proposalSections(finding.detail));
+      if (finding.call_id === call && ["missing_tool_argument","tool_argument_bound"].includes(finding.kind)) sections.unshift(...proposalSections(finding.detail));
     }
     const claim = captured?.findings.find(row => row.call_id === call && row.kind === "capability_claim")?.detail;
     if (claim) sections.unshift({title:"Reported tool limitation",lines:[
       claim.reply, claim.tool + " · " + claim.description, claim.pointer, claim.decision,
     ]});
     if (issue) sections.unshift({title:"Tool-result reference", lines:[issue.pointer,issue.has_invocation_id ?
-      "Earlier assistant invocations with this ID: " + issue.matching_prior_calls : "The message has no usable tool_call_id.",
-      "Inspect how the application assembles this tool message and its preceding assistant call."]});
+      "Earlier invocations with this ID: " + issue.matching_prior_calls : "The tool result had no usable invocation ID.",
+      "Inspect how the application assembles this tool result and its preceding invocation."]});
     const coverage = inputs.length ? `Showing ${Math.min(5,inputs.length)} of ${inputs.length} inputs with captured text.` : "Input text is unavailable for this call.";
-    evidenceSections("captured-call","Captured call " + ref.number,[thread,evidence?.model,coverage].filter(Boolean).join(" · "),sections);
+    const scopes = captured?.trace.span_conversations;
+    const conversation = scopes ? (scopes[call] ? "Conversation " + scopes[call] : "Conversation ID unavailable for this call") : thread;
+    evidenceSections("captured-call","Captured call " + ref.number,[conversation,evidence?.model,coverage].filter(Boolean).join(" · "),sections);
     const reference = element("details",{className:"canvas-reference","data-trace":trace,"data-call":call},
       element("summary",{text:"Captured call reference"}),element("code",{text:trace + " / " + call}));
     output.append(reference);
@@ -901,25 +1282,245 @@ function investigationCanvas(impact, page, models) {
       suggest(records.length ? ["What needs attention first?"] : []);
       return;
     }
-    if (record.sharedIdentifiers && (view === "evidence" || view === "sources")) {
-      const detail = record.sharedIdentifiers;
+    if (record.promptProcessing && ["evidence","sources","action"].includes(view)) {
+      evidenceSections("prompt-processing",facts.title,facts.next,promptProcessingSections(record.promptProcessing,record.finishEvidence));
+      suggest(facts.conversations > 1 ? ["Where else did that repeat?"] : []);
+      return;
+    }
+    if (record.quantity && ["evidence","sources","action"].includes(view)) {
+      output.append(quantityEvidence(record.quantity));
+      suggest(facts.conversations > 1 ? ["Where else did that repeat?"] : []);
+      return;
+    }
+    if (record.catalogOrder && ["evidence","sources","action"].includes(view)) {
+      output.append(catalogOrderEvidence(record.catalogOrder));
+      suggest(facts.conversations > 1 ? ["Where else did that repeat?"] : []);
+      return;
+    }
+    if (record.toolOrder && ["evidence","sources","action"].includes(view)) {
+      if (facts.conversations > 1) output.append(element("h2",{text:facts.title}),
+        element("p",{text:"Example from " + facts.example + ". Each conversation has its own comparison."}));
+      output.append(toolOrderEvidence(record.toolOrder,record.quoteChecks));
+      suggest(facts.conversations > 1 ? ["Where else did that repeat?"] : []);
+      return;
+    }
+    if (record.valueEdit && ["evidence","sources","action"].includes(view)) {
+      output.append(valueEditEvidence(record.valueEdit));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if (record.toolCountChange && ["evidence","sources","action"].includes(view)) {
+      output.append(toolCountComparison(record.toolCountChange));
+      suggest([]);
+      return;
+    }
+    if (record.expansion && ["evidence","sources","action"].includes(view)) {
+      output.append(expansionEvidence(record.expansion));
+      suggest(facts.conversations > 1 ? ["Where else did that repeat?"] : []);
+      return;
+    }
+    if (record.passageEdit && ["evidence","sources","action"].includes(view)) {
+      output.append(passageEditEvidence(record.passageEdit));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if (record.retrievalOrder && ["evidence","sources","action"].includes(view)) {
+      output.append(retrievalOrderEvidence(record.retrievalOrder));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if (record.answerField && ["evidence","sources","action"].includes(view)) {
+      visibleCalls = [{row:{trace:record.capture.trace,call:record.capture.call,thread:facts.example},number:1,filters:record.filters}];
+      output.append(answerFieldEvidence(record.answerField, () => ask("Show call 1")));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if ((record.scopedObservation || record.checkedAnswer) && ["evidence","sources","action"].includes(view)) {
+      output.append(record.checkedAnswer ? answerCheckEvidence(record.checkedAnswer) : scopedObservationEvidence(record.scopedObservation));
+      suggest(facts.conversations > 1 ? ["Where else did that repeat?"] : []);
+      return;
+    }
+    if (record.newerRecord && ["evidence","sources","action"].includes(view)) {
+      const detail = record.newerRecord;
+      visibleCalls = [detail.current,detail.peer].map((r,i) => ({row:{trace:r.trace,call:r.call,thread:r.thread,datedRecord:r.record},number:i+1,filters:record.filters}));
+      evidenceSections("newer-record",facts.title,facts.observed,newerRecordSections(detail,n => ask("Show call " + n)));
+      suggest(facts.conversations > 1 ? ["Where else did that repeat?"] : []);
+      return;
+    }
+    if (record.retrievalSlot && ["evidence","sources","action"].includes(view)) {
+      output.append(retrievalSlotEvidence(record.retrievalSlot));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if (record.sqliteColumn && ["evidence","sources","action"].includes(view)) {
+      output.append(sqliteColumnEvidence(record.sqliteColumn));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if (record.argumentMapping && ["evidence","sources","action"].includes(view)) {
+      output.append(argumentMappingEvidence(record.argumentMapping));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if (record.argumentExample && ["evidence","sources","action"].includes(view)) {
+      output.append(argumentExampleEvidence(record.argumentExample,record.capture.trace,record.capture.call));
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if (record.sharedText && (view === "evidence" || view === "sources" || (record.sharedText.experiment && view === "action"))) {
+      const detail = record.sharedText;
+      const coverage = detail.experiment ? await api("shared-passage-coverage",{...record.filters,workflow:record.capture.workflow}) : null;
+      if (signal.aborted) return;
       visibleCalls = [
         {row:{trace:record.capture.trace,call:record.capture.call,thread:facts.example},number:1,filters:record.filters},
         {row:{...detail.peer,identifierMatches:detail.matches},number:2,filters:record.filters},
       ];
-      evidenceSections("shared-identifiers",facts.title,facts.observed,[
+      evidenceSections(detail.matches[0].reply_excerpt ? "shared-passage" : "shared-identifiers",facts.title,facts.observed,[
         ...identifierSections(detail),
+        ...(detail.retrieved_excerpt ? [{title:"One passage retrieved for this question",lines:[detail.retrieved_excerpt]}] : []),
+        ...passageExperimentSections(detail,record.capture.trace,record.capture.call,status),
+        ...(coverage ? [{title:"Comparison coverage in this workflow",lines:[
+          coverage.compared + " of " + plural(coverage.total,"trace") + " compared. " + coverage.flagged + " contained repeated wording.",
+          plural(coverage.without_eligible_input,"trace") + " without eligible input. " +
+            plural(coverage.without_comparable_neighbor,"trace") + " without a comparable earlier request.",
+        ]}] : []),
         {title:"Reply and current request",lines:[facts.next],action:"Inspect this call",onAction:() => ask("Show call 1")},
         {title:"Earlier conversation",lines:[detail.peer.thread],action:"Inspect earlier call",onAction:() => ask("Show call 2")},
       ]);
       suggest(["Where else did that repeat?","What should I test next?"]);
       return;
     }
-    if ((record.missingArgument || record.referenceLinks) && (view === "evidence" || view === "sources")) {
+    if (record.chatCompletion && (view === "evidence" || view === "sources")) {
+      const sections = toolChoiceSections(record.chatCompletion);
       visibleCalls = [{row:{trace:record.capture.trace,call:record.capture.call,thread:facts.example},number:1,filters:record.filters}];
-      const sections = record.referenceLinks ? referenceLinkSections(record.referenceLinks) : proposalSections(record.missingArgument);
-      sections.push({title:record.referenceLinks ? "Check the source" : "Check dispatch",lines:[facts.next],action:"Inspect this call",onAction:() => ask("Show call 1")});
-      evidenceSections(record.referenceLinks ? "reference-links" : "missing-tool-argument",facts.title,facts.observed,sections);
+      sections[1].action = "Inspect this call";
+      sections[1].onAction = () => ask("Show call 1");
+      if (record.chatCompletion.continuation) {
+        visibleCalls.push({row:{trace:record.capture.trace,call:record.chatCompletion.continuation.call,
+          thread:facts.example},number:2,filters:record.filters});
+        sections[2].action = "Inspect the next call";
+        sections[2].onAction = () => ask("Show call 2");
+      }
+      evidenceSections("chat-completion",facts.title,facts.observed,sections);
+      suggest(["Where else did that repeat?","What should I test next?"]);
+      return;
+    }
+    if (record.toolError && (view === "evidence" || view === "sources")) {
+      const detail = record.toolError;
+      const sections = toolErrorSections(detail);
+      const change = detail.result_change?.receipt;
+      const calls = [record.capture.call, detail.following?.call, detail.contract_difference?.proposal_call,
+        detail.undeclared_arguments?.proposal_call,
+        detail.propagation?.model_span, change?.execution, change?.call].filter(Boolean);
+      visibleCalls = calls.map((call,i) => ({row:{trace:record.capture.trace,call,thread:facts.example},number:i+1,filters:record.filters}));
+      const execution = sections.find(section => ["Tool execution","Error inside the tool"].includes(section.title));
+      execution.action = "Inspect tool execution";
+      execution.onAction = () => ask("Show call 1");
+      if (change) {
+        const original = sections.find(section => section.title === "Value returned by " + change.tool);
+        original.action = "Inspect original execution";
+        original.onAction = () => ask("Show call " + (calls.indexOf(change.execution) + 1));
+        const received = sections.find(section => section.title === "Value in the model request");
+        received.action = "Inspect receiving request";
+        received.onAction = () => ask("Show call " + (calls.indexOf(change.call) + 1));
+      }
+      if (detail.following) {
+        const received = sections.find(section => section.title === "Request containing the result");
+        received.action = "Inspect model call";
+        received.onAction = () => ask("Show call 2");
+      }
+      if (detail.propagation?.model_span) {
+        const prior = sections.find(section => section.title === "Last completed model call in the step");
+        prior.action = "Inspect the delegate’s model call";
+        prior.onAction = () => ask("Show call " + calls.length);
+      }
+      if (detail.contract_difference) {
+        const declaration = sections.at(-1);
+        declaration.action = "Inspect originating model call";
+        declaration.onAction = () => ask("Show call " + calls.length);
+      }
+      if (detail.undeclared_arguments) {
+        const schema = sections.find(section => section.title === "Advertised schema");
+        schema.action = "Inspect originating model call";
+        schema.onAction = () => ask("Show call " + (calls.indexOf(detail.undeclared_arguments.proposal_call) + 1));
+      }
+      if (detail.recovery) {
+        for (const [title, action, call] of [
+          ["Follow-up execution","Inspect follow-up execution",detail.recovery.execution.call],
+          ["Result in the final model request","Inspect final model request",detail.recovery.delivery.call],
+        ]) {
+          const section = sections.find(item => item.title === title);
+          visibleCalls.push({row:{trace:record.capture.trace,call,thread:facts.example},number:visibleCalls.length+1,filters:record.filters});
+          const number = visibleCalls.length;
+          section.action = action;
+          section.onAction = () => ask("Show call " + number);
+        }
+      }
+      if (record.toolFollowups && facts.observations > 1) {
+        const {text_replies, tool_proposals, unverified} = record.toolFollowups;
+        sections.push({title:"Follow-up across these failures",lines:[
+          text_replies + (text_replies === 1 ? " linked text reply" : " linked text replies"),
+          plural(tool_proposals,"linked tool proposal"),
+          plural(unverified,"execution") + " with model follow-up unverified",
+        ]});
+      }
+      evidenceSections("tool-error",facts.title,facts.observed,sections);
+      suggest(["Where else did that repeat?","What should I test next?"]);
+      return;
+    }
+    if (record.repeatedToolError && ["evidence","sources","action"].includes(view)) {
+      const sections = repeatedToolErrorSections(record.repeatedToolError);
+      if (view === "action") {
+        const {trace,call} = record.capture;
+        const plan = await api("retry-source-plan",{trace,call},true);
+        if (signal.aborted) return;
+        if (plan) {
+          const [field] = Object.keys(plan.case.expected.outcome);
+          sections.push({title:"Where did " + field + " come from?",
+            lines:["Give the tool description and the earlier call different values for " + field +
+              ". Compare which value the model proposes.",
+              "The download includes the recorded request. Running all four conditions takes 12 model calls."],
+            action:"Download comparison",onAction:() => downloadJson("retry-source-plan.json",plan),
+          });
+        } else {
+          sections.push({title:"What to check",lines:[facts.next]});
+        }
+      }
+      evidenceSections("repeated-tool-error",facts.title,facts.observed,sections);
+      suggest(["Where else did that repeat?","What should I test next?"]);
+      return;
+    }
+    if (record.citationPassage && ["evidence","sources","action"].includes(view)) {
+      const d = record.citationPassage;
+      visibleCalls = [d.cited.retrieval_call, d.located.retrieval_call].map((call,i) =>
+        ({row:{trace:record.capture.trace,call,thread:facts.example},number:i+1,filters:record.filters}));
+      const sections = citationPassageSections(d);
+      for (const [i,label] of ["Inspect cited retrieval","Inspect matching retrieval"].entries()) {
+        sections[i].action = label;
+        sections[i].onAction = () => ask("Show call " + (i+1));
+      }
+      evidenceSections("citation-passage",facts.title,d.claim,sections);
+      suggest(["Where else did that repeat?"]);
+      return;
+    }
+    if ((record.argumentCheck || record.referenceLinks) && (view === "evidence" || view === "sources")) {
+      visibleCalls = [{row:{trace:record.capture.trace,call:record.capture.call,thread:facts.example},number:1,filters:record.filters}];
+      const addCall = call => {
+        const number = visibleCalls.length + 1;
+        visibleCalls.push({row:{trace:record.capture.trace,call,thread:facts.example},number,filters:record.filters});
+        return () => ask("Show call " + number);
+      };
+      const failure = record.argumentCheck?.linked_failure;
+      const inspectFailure = failure && addCall(failure.call);
+      const later = record.argumentCheck?.later_proposal;
+      const inspectLater = later && addCall(later.call);
+      const sections = record.referenceLinks ? referenceLinkSections(record.referenceLinks) : proposalSections(record.argumentCheck, inspectLater, inspectFailure);
+      sections.push({title:record.referenceLinks ? "Check the source" : "Original proposal",lines:[facts.next],action:"Inspect this call",onAction:() => ask("Show call 1")});
+      if (later?.execution) {
+        sections.push({title:"Recorded execution",lines:[later.execution.status_evidence?.field || later.execution.invocation_evidence.field],
+          action:"Inspect execution",onAction:addCall(later.execution.call)});
+      }
+      evidenceSections(record.referenceLinks ? "reference-links" : "tool-argument",facts.title,facts.observed,sections);
       suggest(["Where else did that repeat?","What should I test next?"]);
       return;
     }
@@ -991,6 +1592,18 @@ function investigationCanvas(impact, page, models) {
         intervening = betweenCopies(context, copies);
       }
     }
+    if (view === "evidence" && record.candidateFragment) {
+      const edit = record.candidateFragment;
+      const {trace,call,sources} = record.capture;
+      const captured = await api("trace",{id:trace,call},true);
+      if (signal.aborted) return;
+      const item = captured?.trace.calls.find(row => row.id === call)?.context.find(input => input.id === sources[0]);
+      const fragment = item?.request_fragment;
+      if (item?.text != null && fragment?.pointer === edit.pointer && fragment?.text_range &&
+          fragment.text_range.start_byte === edit.text_range?.start_byte && fragment.text_range.end_byte === edit.text_range?.end_byte) {
+        detail = "Tested edit: " + JSON.stringify(boundedExcerpt(item.text,100)) + " → " + JSON.stringify(boundedExcerpt(edit.replacement,100));
+      }
+    }
     const surface = A2ContextA2UI.answerSurface({title:name,description:text && view !== "action" ? null : description,
       map,detail}, () => {});
     surface.className = "canvas-result";
@@ -1023,8 +1636,7 @@ function investigationCanvas(impact, page, models) {
     const model = picker.value;
     let displayQuestion = question;
     const knownWorkflows = workspaceWorkflows;
-    lead.hidden = true;
-    home.classList.add("has-answer");
+    openAnswer();
     heading.textContent = scope.workflow ? workflowName(scope.workflow) : "All workflows";
     suggest([]);
     output.replaceChildren(element("div",{className:"canvas-question",text:question}));
@@ -1119,8 +1731,18 @@ function investigationCanvas(impact, page, models) {
       const names = knownWorkflows === workspaceWorkflows ? workspaceWorkflows : [...new Set([...knownWorkflows,...workspaceWorkflows])];
       const mentions = selected ? [] : workflowsInQuestion(question,names);
       const named = mentions.length === 1 && mentions[0] !== scope.workflow ? mentions[0] : null;
-      if (!selected && /\btool[- ](?:result[- ]?)?reference score\b/i.test(question)) {
+      if (!selected && /\b(empty searches|search result counts|search coverage)\b/i.test(question)) {
+        await showSearchResults(displayQuestion,named ? {...scope,workflow:named} : scope,signal);
+        if (!signal.aborted) status.textContent = "";
+        return;
+      }
+      if (!selected && isToolReferenceQuestion(question)) {
         await showToolReferenceScore(displayQuestion,named ? {...scope,workflow:named} : scope,signal);
+        if (!signal.aborted) status.textContent = "";
+        return;
+      }
+      if (!selected && isToolDeliveryQuestion(question)) {
+        await showToolDeliveryCoverage(displayQuestion,named ? {...scope,workflow:named} : scope,signal);
         if (!signal.aborted) status.textContent = "";
         return;
       }
@@ -1219,10 +1841,10 @@ function investigationCanvas(impact, page, models) {
         /\b(sensitiv\w*|depend\w*|probabilit\w*|influenc\w*|attribut\w*)\b/i.test(question) &&
         /\b(outputs?|answers?|sources?|prompts?|instructions?|polic(?:y|ies)|edit\w*|chang\w*|model)\b/i.test(question);
       const tokenNumber = /\b(?:output token|token|position)\s+#?(\d{1,9})\b/i.exec(question);
-      if (!selected && !wantsTest && (wordMeasurement || (tokenNumber && (previous?.tokenCard || /\btoken\b/i.test(question))) ||
-          /\b(token[- ](?:position|level|map|chart|diagram)|source edits (?:across|along) (?:the|this) answer|which source mattered at this (?:word|token))\b/i.test(question))) {
-        const filters = named ? {...scope,workflow:named} : (previous?.tokenCard ? previous.filters : scope);
-        await showTokenEvidence(question,filters,named ? null : previous,signal,tokenNumber && Number(tokenNumber[1]));
+      if (selected?.tokenCard || (!selected && !wantsTest && (wordMeasurement || (tokenNumber && (previous?.tokenCard || /\btoken\b/i.test(question))) ||
+          /\b(token[- ](?:position|level|map|chart|diagram)|source edits (?:across|along) (?:the|this) answer|which source mattered at this (?:word|token))\b/i.test(question)))) {
+        const filters = selected?.filters || (named ? {...scope,workflow:named} : (previous?.tokenCard ? previous.filters : scope));
+        await showTokenEvidence(question,filters,selected || (named ? null : previous),signal,tokenNumber && Number(tokenNumber[1]));
         if (!signal.aborted) status.textContent = "";
         return;
       }
@@ -1327,7 +1949,13 @@ function investigationCanvas(impact, page, models) {
       let candidates = records;
       let subject = previous;
       const terms = wantsTest ? recommendationTopics(question).slice(0,8) : canvasTerms(question);
-      if (named) {
+      if (!selected && !wantsTest && repeatedInputQuestion.test(question)) {
+        const filters = named ? {...scope,workflow:named} : scope;
+        const matches = await api("findings",{...filters,kind:"duplicate"});
+        if (signal.aborted) return;
+        candidates = matches.rows.map(card => canvasRecord(card,filters));
+        subject = null;
+      } else if (named) {
         const filters = {...scope,workflow:named};
         const matches = await api("findings",{...filters,...(terms.length && {terms:terms.join(" ")})});
         if (signal.aborted) return;
@@ -1489,14 +2117,480 @@ function investigationCanvas(impact, page, models) {
     currentTotal = impact.recommendations;
     moreEvidence = page.next_offset != null;
     records = page.rows.map(card => canvasRecord(card,scope));
+    if (home.classList.contains("has-answer")) {
+      renderRecommendationFeed();
+      openAnswer();
+    }
     if (previous?.filters.workflow === scope.workflow) {
       previous = records.find(r => r.facts.id === previous?.facts.id) || (moreEvidence ? previous : null);
     }
   }
   home.updateEvidence = (impact, page) => {
     applyEvidence(impact,page);
-    if (!lead.hidden) showBriefing();
+    if (!home.classList.contains("has-answer")) showBriefing();
   };
   home.updateEvidence(impact,page);
+  if (initialCard) {
+    previous = canvasRecord(initialCard);
+    openAnswer();
+    heading.textContent = workflowName(initialCard.evidence.workflow);
+    const title = "What happened in this conversation?";
+    active = new AbortController();
+    inspect(previous,"evidence",title,null,null,active.signal).catch(error => {status.textContent = error.message;});
+    remember(title,previous.facts.id,"evidence",previous.facts.observed);
+  }
+  return home;
+}
+
+// The analyst runs on the server. Closing this canvas only stops its status polling.
+function ambientCanvas(workflow, initialFindings, initialGuidance) {
+  const home = element("div",{className:"canvas-home ambient-home"});
+  const stateLine = element("p",{className:"ambient-state",role:"status"});
+  const briefing = element("section",{className:"ambient-brief feed","aria-label":"Recommendations"});
+  const feedTitle = element("h2",{className:"ambient-heading",text:"Recommendations"});
+  const answers = element("div",{className:"ambient-answers","aria-live":"polite"});
+  const prompts = element("div",{className:"canvas-prompts","aria-label":"Model-suggested questions"});
+  const input = element("input",{type:"text",maxlength:1200,required:"",placeholder:"Ask about this evidence…","aria-label":"Ask the ambient analyst"});
+  const submit = element("button",{type:"submit","aria-label":"Ask analyst",text:"↑"});
+  const form = element("form",{className:"canvas-composer"},input,submit);
+  const error = element("p",{className:"canvas-status",role:"status"});
+  let attached = false, last = "", asking = false, conversation = false;
+  let findings = initialFindings, guidance = initialGuidance;
+  let briefs = [], pending = 0, failed = 0, unverified = 0, answerTrace;
+  let anchor = new URLSearchParams(location.hash.slice(1));
+  let selectedCard = workflow && anchor.get("recommendation");
+  let updateVersion = 0, poll;
+  const history = [];
+  home.classList.toggle("workflow-home", Boolean(workflow));
+  byId("title").textContent = workflow ? workflowName(workflow) : "Recommendations";
+  home.append(...(workflow ? [feedTitle] : []),briefing,answers,prompts,form,error,stateLine);
+  form.hidden = !workflow;
+
+  function sources(items, brief) {
+    const panel = element("details",{className:"ambient-evidence"});
+    panel.append(element("summary",{text:"Supporting evidence (" + items.length + ")"}));
+    for (const [index, e] of items.entries()) {
+      const content = [];
+      if (e.counts) content.push(e.counts.empty + " empty · " + e.counts.nonempty + " with documents · " + e.counts.unknown + " unknown");
+      if (e.observation) content.push(e.observation);
+      if (e.application_task) content.push("Original application task · " + e.application_task.text);
+      if (e.application_response) content.push("Application response · " + e.application_response.text);
+      if (e.kind === "retrieval probe") {
+        content.push(e.query, "Recorded reply · " + e.reply, "Original passage IDs · " + e.reviewed_ids.join(", "));
+        if (e.candidate) content.push(e.candidate.quote);
+      }
+      if (e.kind === "entity reference") {
+        content.push(e.entity, e.tool + " · " + e.argument + " = " + JSON.stringify(e.value),
+          "Reference identifier · " + JSON.stringify(e.reference.expected),
+          "Reference record · " + e.reference.source + " · " + e.reference.version,
+          "Recorded reply · " + e.quote);
+      }
+      if (e.kind === "source gap") {
+        const record = e.record;
+        content.push("Approved record " + record.id + " · " + record.version,
+          record.field + " · " + JSON.stringify(record.value), record.text);
+      }
+      if (e.tool_handoff) {
+        const handoff = e.tool_handoff;
+        content.push(handoff.tool + " · Tool result in the model input", handoff.result_in_model_input,
+          "Recorded reply · " + handoff.recorded_reply);
+        if (handoff.delivery === "equivalent_json") {
+          content.push("The tool output and its received copy have the same decoded JSON values.");
+        }
+      }
+      if (e.tool_choice) {
+        const sections = e.tool_choice.proposal_count ? toolChoiceSections(e.tool_choice) : toolChoiceReceiptSections(e.tool_choice);
+        for (const section of sections) content.push(section.title, ...section.lines);
+      }
+      const argumentsEvidence = toolArgumentSections(e.tool_argument_handoffs).map(section =>
+        element("div",{className:"ambient-source"},element("strong",{text:section.title}),
+          ...section.lines.map(text => element("p",{text}))));
+      for (const c of e.calls || []) {
+        for (const q of c.question || []) content.push(q.text);
+        for (const s of c.context_sources || []) content.push(s.role + " · " + s.text);
+        for (const a of c.result || []) content.push(typeof a === "string" ? a : a.kind + " · " + a.text);
+        if (c.reported_documents != null) content.push("Documents returned: " + c.reported_documents);
+      }
+      const coordinates = (e.examples || []).map(row => row.trace + " / " + row.call);
+      for (const boundary of [e.application_task, e.application_response]) {
+        if (boundary) coordinates.push(boundary.evidence.span_id + " / " + boundary.evidence.field);
+      }
+      const trace = e.trace || e.example_trace, call = e.call || e.example_call;
+      if (trace) coordinates.push(trace + (call ? " / " + call : ""));
+      if (e.kind === "source gap") {
+        for (const position of e.requests) {
+          coordinates.push("Provider request checked · " + position.span_id + " / " + position.field);
+        }
+      }
+      if (e.kind === "entity reference") {
+        for (const [label, position] of Object.entries({
+          "User text":e.task, "Proposal":e.proposal, "Execution":e.execution,
+          "Received result":e.received, "Reply":e.reply,
+        })) {
+          coordinates.push(label + " · " + [position.span_id,position.field,
+            position.message_index == null ? null : "message " + position.message_index,
+            position.part_index == null ? null : "part " + position.part_index].filter(Boolean).join(" / "));
+        }
+        coordinates.push("User excerpt · " + e.task_pointer + " · bytes " + e.entity_bytes.join("–"),
+          "Reference tool definition · " + e.lookup_pointer, "Reply excerpt bytes " + e.reply_bytes.join("–"));
+      }
+      if (e.candidate) {
+        coordinates.push("Passage " + e.candidate.id + " / UTF-8 quote bytes " + e.candidate.bytes.join("–"));
+        const location = e.candidate.capture?.location;
+        if (location) coordinates.push("Captured input · " + location.pointer + " / UTF-8 bytes " + location.bytes.join("–"));
+      }
+      if (e.tool_handoff) for (const [label, evidence] of Object.entries({
+        "Tool result": e.tool_handoff.execution,
+        "Model input": e.tool_handoff.received,
+        "Model reply": e.tool_handoff.reply,
+      })) {
+        const message = evidence.message_index == null ? "" : " / message " + evidence.message_index;
+        coordinates.push(label + " · " + evidence.span_id + " / " + evidence.field + message);
+      }
+      const retrieval = e.retrieval_input;
+      const changes = retrieval?.delivery_changes || [];
+      const passages = retrieval && element("details",{},
+        element("summary",{text:"Retrieved passage excerpts"}),
+        ...retrieval.passages.filter(passage => !changes.some(change =>
+          change.document_identity === passage.id && change.retrieval_call === passage.retrieval_call
+        )).map(({id,origin,location,excerpt}) => {
+          const coordinates = location.bytes
+            ? retrieval.answer_call + " / " + location.pointer + " / UTF-8 bytes " + location.bytes.join("–")
+            : "Exact request position unavailable";
+          return element("div",{className:"ambient-source"},element("strong",{text:"Passage " + id}),
+            element("p",{text:excerpt}),element("code",{text:coordinates}),
+            element("code",{text:"Retrieval source · " + origin.span_id + " / " + origin.field}));
+        }),
+        ...changes.map(change => {
+          const {pointer} = change.request_location;
+          const origin = change.retrieval_evidence;
+          const range = change.change;
+          const bytes = range?.request.bytes || change.request_location.bytes;
+          return element("div",{className:"ambient-source"},
+            element("strong",{text:"Change to passage " + change.document_identity}),
+            element("p",{text:"Retrieved · " + (range ? changedRangeText(range.retrieved) : change.retrieved_text)}),
+            element("code",{text:origin.span_id + " / " + origin.field +
+              (range ? " / UTF-8 bytes " + range.retrieved.bytes.join("–") : "")}),
+            element("p",{text:"In the provider request · " + (range ? changedRangeText(range.request) : change.received_text)}),
+            element("code",{text:retrieval.answer_call + " / " + pointer + " / UTF-8 bytes " + bytes.join("–")}));
+        }),
+        retrieval.excerpts_omitted && element("p",{text:"Additional passages omitted from this view."}),
+        retrieval.unordered_retrievals > 0 && element("p",{text:"Some retrieval timestamps could not be ordered."}));
+      const excerpts = (e.excerpts || []).map(({role,label,excerpt,truncated,omitted_prefix,location,request_location,source_origin,requirement,document_bytes,excerpt_bytes,runtime_retention}, positionIndex) => {
+        const bytes = document_bytes || excerpt_bytes;
+        const position = [location.span_id,location.field,
+          location.message_index != null && "message " + location.message_index,
+          location.part_index != null && "part " + location.part_index,
+          bytes && "UTF-8 bytes " + bytes.join("–")].filter(Boolean).join(" / ");
+        const coordinate = element("code",{text:position});
+        const evidence = `${index}-${positionIndex}`;
+        const permalink = brief?.trace && brief.updated != null && new URLSearchParams({
+          recommendation:brief.trace,review:brief.updated,evidence,
+        });
+        const name = label || role.replaceAll("_"," ");
+        const displayed = excerpt === "" && role.startsWith("document_") ? "No text in this range" :
+          omitted_prefix ? "…" + excerpt : excerpt + (truncated ? "…" : "");
+        return element("div",{className:"ambient-source"},element("strong",{text:requirement ? "Requirement · " + name : name}),
+          element("p",{text:displayed}),
+          runtime_retention === "unknown_after_truncation" && element("p",{text:"Sent in the request. The runtime shortened the prompt and did not report which text it retained."}),permalink
+            ? element("a",{href:url({workflow:brief.workflow})+"#"+permalink,"data-evidence":evidence,"data-review":brief.updated},coordinate)
+            : coordinate,
+          request_location && element("code",{text:({
+            json_content_match:"JSON value in captured input",
+            html_entity_match:"HTML-escaped text in captured input",
+          }[request_location.status] || "Captured input") + " · " + request_location.pointer +
+            (request_location.bytes ? " / UTF-8 bytes " + request_location.bytes.join("–") : "")}),
+          source_origin && element("code",{text:"Retrieved from · " + source_origin.span_id + " / " + source_origin.field}));
+      });
+      panel.append(element("div",{className:"ambient-source"},element("strong",{text:e.conversation || e.type || e.kind}),
+        ...content.map(text => element("p",{text})),...coordinates.map(text => element("code",{text})),passages,...excerpts,...argumentsEvidence));
+    }
+    return panel;
+  }
+  function showPrompts(questions) {
+    prompts.replaceChildren(...(questions.length ? [A2ContextA2UI.questions(questions,question => askAnalyst(question))] : []));
+  }
+  function article(b) {
+    return element("article",{},element("h2",{text:b.title}),element("p",{className:"ambient-copy",text:b.body}),
+      ...(b.observations || []).slice(0,2).map(text => element("p",{className:"ambient-fact",text})),sources(b.evidence));
+  }
+  function openWorkflowCard(owner, key) {
+    const anchor = new URLSearchParams({recommendation:key});
+    return link("Open " + workflowName(owner),url({workflow:owner}) + "#" + anchor,"action");
+  }
+  function actionFor(brief, key) {
+    const question = brief.questions[0];
+    if (!workflow) return openWorkflowCard(brief.workflow,key);
+    if (brief.evidence.some(item => item.kind === "source gap")) {
+      const action = element("button",{type:"button",className:"ambient-investigate",text:"Review the suggested source"});
+      action.addEventListener("click",() => {
+        const panel = action.closest("article").querySelector(".ambient-evidence");
+        panel.open = true;
+        panel.querySelector("summary").focus();
+      });
+      return action;
+    }
+    if (!question) return null;
+    const action = element("button",{type:"button",className:"ambient-investigate",text:question});
+    action.addEventListener("click",() => askAnalyst(question,brief.trace));
+    return action;
+  }
+
+  function occurrenceList(brief) {
+    if (!(brief.occurrence_count > 1)) return null;
+    const list = element("ul");
+    const status = element("p",{role:"status",hidden:""});
+    const more = element("button",{type:"button",text:"Show more occurrences",hidden:""});
+    const panel = element("details",{className:"ambient-occurrences"},
+      element("summary",{text:plural(brief.occurrence_count,"affected trace")}),list,status,more);
+    let offset = 0;
+    async function load() {
+      if (more.disabled || offset == null) return;
+      more.disabled = true;
+      status.hidden = true;
+      try {
+        const page = await api("ambient",{workflow:brief.workflow,trace:brief.trace,offset});
+        for (const row of page.rows) {
+          const current = row.trace === brief.trace;
+          const shortTrace = row.trace.replace(/^otlp:/,"").slice(0,10);
+          const label = row.observation || "Trace " + shortTrace;
+          const fragment = new URLSearchParams({recommendation:row.trace});
+          list.append(element("li",{},current
+            ? element("span",{text:label})
+            : link(label,url({workflow:brief.workflow})+"#"+fragment),
+          element("span",{className:"ambient-occurrence-meta",text:
+            fullDate(row.updated) + " · " + shortTrace + (current ? " · Shown above" : "")})));
+        }
+        offset = page.next_offset;
+        more.hidden = offset == null;
+        if (!list.children.length) {
+          status.textContent = "The earlier evidence has expired.";
+          status.hidden = false;
+        }
+      } catch {
+        status.textContent = "Could not load occurrences.";
+        status.hidden = false;
+        more.hidden = false;
+      } finally {
+        more.disabled = false;
+      }
+    }
+    panel.addEventListener("toggle",() => {if (panel.open && offset === 0) load();});
+    more.addEventListener("click",load);
+    return panel;
+  }
+
+  function renderRecommendations() {
+    const disclosure = ".ambient-evidence,.ambient-occurrences";
+    const open = new Set([...briefing.querySelectorAll(disclosure)].filter(node => node.open)
+      .map(node => node.className + " " + node.closest("article")?.dataset.key));
+    const represented = new Set();
+    const recorded = findings.rows.filter(showInRecommendations).map(row => {
+      const owner = row.evidence.workflow;
+      const related = briefs.find(b => b.workflow === owner && b.evidence.some(e =>
+        e.type === row.kind && e.example_trace === row.evidence.trace_id && e.example_call === row.evidence.call_id));
+      const source = {kind:kindLabels[row.kind] || row.kind,observation:row.action.basis,
+        trace:row.evidence.trace_id,call:row.evidence.call_id,
+        tool_choice:row.kind === "tool_choice" ? row.evidence.detail : null};
+      const replay = row.evidence.detail.follow_through;
+      const dispatch = row.evidence.detail.sandbox_dispatch;
+      const evidence = replay
+        ? element("details", {className:"ambient-evidence"}, element("summary", {text:"Supporting evidence"}), followThroughEvidence(replay))
+        : dispatch || ["conflict","inference_error","workflow_error","output_limit","tool_dispatch_limit","prompt_truncation","scoped_observation","answer_check","tool_argument_bound"].includes(row.kind) || row.evidence.detail.tool_count_change || row.evidence.detail.result_change || row.evidence.detail.undeclared_arguments
+        ? element("details", {className:"ambient-evidence"}, element("summary", {text:"Supporting evidence"}),
+          dispatch ? sandboxDispatch(dispatch) : visual(row.kind,row.evidence.detail))
+        : sources([source]);
+      const card = findingCard(row,evidence);
+      card.dataset.key = row.id;
+      if (related) {
+        represented.add(related);
+        const action = actionFor(related,row.id);
+        if (action) card.querySelector(".suggestion").append(action);
+      } else if (!workflow && owner) {
+        card.querySelector(".suggestion").append(openWorkflowCard(owner,row.id));
+      }
+      return card;
+    });
+    const suggested = briefs.filter(b => b.status === "investigate" && !represented.has(b)).map(b => {
+      const key = b.trace || b.workflow;
+      const action = actionFor(b,key);
+      return element("article",{className:"ambient-card","data-key":key},
+        element("span",{className:"label",text:workflow ? "Suggested investigation" : workflowName(b.workflow) + " · Suggested investigation"}),
+        element("h2",{text:b.title}),
+        b.evidence.some(e => ["captured diagnosis","entity reference","source gap"].includes(e.kind)) &&
+          element("p",{className:"ambient-copy",text:b.observations[0]}),
+        element("p",{className:"ambient-copy",text:b.body}),
+        action, sources(b.evidence,b), occurrenceList(b));
+    });
+    const tiles = [...suggested, ...recorded];
+    if (!tiles.length) {
+      const reviewed = briefs.some(b => !["insufficient_capture", "unverified_recommendation"].includes(b.assessment));
+      const message = pending ? "Reviewing captured activity…" : reviewed ? "No recommendations in the latest sample."
+        : failed ? "The analyst couldn’t finish reviewing this activity."
+        : unverified ? "The analyst couldn’t verify a recommendation from this evidence." : "Waiting for captured inputs and outcomes.";
+      tiles.push(!pending && !reviewed && !failed && !unverified && guidance ? guidance : element("p",{className:"empty",text:message}));
+    }
+    if (findings.next_offset != null || recorded.length < findings.rows.length) tiles.push(link("See all recorded findings",url({cards:1})));
+    briefing.replaceChildren(...tiles);
+    for (const node of briefing.querySelectorAll(disclosure)) {
+      node.open = open.has(node.className + " " + node.closest("article")?.dataset.key);
+    }
+    const selected = selectedCard && tiles.find(tile => tile.dataset.key === selectedCard);
+    if (selected) {
+      requestAnimationFrame(() => {
+        if (!selected.isConnected) return;
+        selectedCard = null;
+        selected.tabIndex = -1;
+        const fragment = anchor.get("evidence");
+        const excerpt = fragment && Array.from(selected.querySelectorAll("[data-evidence]")).find(node =>
+          node.dataset.evidence === fragment && node.dataset.review === anchor.get("review"));
+        if (excerpt) {
+          excerpt.closest("details").open = true;
+          excerpt.focus();
+        } else {
+          if (fragment) error.textContent = "This link refers to evidence from an earlier review.";
+          selected.focus();
+        }
+      });
+    } else if (selectedCard && last && !pending && anchor.has("evidence")) {
+      error.textContent = "This review is no longer in the recommendations feed.";
+      selectedCard = null;
+    }
+    if (!conversation && workflow) {
+      const b = briefs[0];
+      const alreadyShown = b && briefing.querySelector(".ambient-investigate");
+      showPrompts(b ? b.questions.slice(alreadyShown ? 1 : 0) : []);
+    }
+  }
+
+  async function measuredToolScore(delivery = false) {
+    const kind = delivery ? "tool-delivery-coverage" : "tool-reference-score";
+    const score = await api(kind,{workflow});
+    const selected = element("div",{"aria-live":"polite"});
+    let selection = 0;
+    const render = delivery ? toolDeliveryEvidence : toolReferenceEvidence;
+    const evidence = render(score, async row => {
+      const ticket = ++selection;
+      selected.replaceChildren();
+      try {
+        const captured = await api("trace",{id:row.trace,call:row.call});
+        if (ticket !== selection) return;
+        if (delivery) {
+          const sections = toolReceiptSections(captured);
+          if (!sections.length) throw new Error("This receipt has changed. Ask for coverage again.");
+          const detail = A2ContextA2UI.evidenceSections("ambient-delivery-receipt",{title:"Receiving call",sections});
+          detail.className = "canvas-result canvas-evidence-sections";
+          Object.assign(detail.dataset,{trace:row.trace,call:row.call});
+          selected.replaceChildren(detail);
+          return;
+        }
+        const issue = captured.tool_reference_issue;
+        if (issue?.pointer !== row.pointer) throw new Error("This score example has changed. Ask for the score again.");
+        const reference = element("div",{className:"ambient-source","data-trace":row.trace,"data-call":row.call},
+          element("strong",{text:"Recorded tool-result reference"}),element("code",{text:issue.pointer}),
+          element("p",{text:issue.has_invocation_id ? "Earlier invocations with this ID: " + issue.matching_prior_calls : "The tool result had no invocation ID."}),
+          element("code",{text:row.trace + " / " + row.call}));
+        selected.replaceChildren(reference);
+      } catch (err) {
+        if (ticket === selection) selected.textContent = err.message;
+      }
+    });
+    const surface = A2ContextA2UI.evidenceSections("ambient-" + kind,evidence);
+    surface.className = "canvas-result canvas-evidence-sections";
+    return element("article",{},surface,selected);
+  }
+
+  async function askAnalyst(raw, trace = answerTrace) {
+    const question = raw.trim();
+    if (asking || !question || !workflow) return;
+    asking = true;
+    input.disabled = submit.disabled = true;
+    error.textContent = "Reviewing this workflow’s evidence…";
+    try {
+      const turn = element("p",{className:"ambient-question",tabindex:"-1",text:question});
+      const delivery = isToolDeliveryQuestion(question);
+      if (delivery || isToolReferenceQuestion(question)) {
+        answers.append(turn,await measuredToolScore(delivery));
+        turn.focus();
+        input.value = "";
+        error.textContent = "";
+        return;
+      }
+      const sameEvidence = trace === answerTrace;
+      const response = await fetch("/api/sidecar/ambient",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({workflow,question,trace,history:sameEvidence ? history.slice(-3) : []})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message || "The analyst could not answer.");
+      conversation = true;
+      if (!sameEvidence) {
+        history.length = 0;
+        answers.replaceChildren();
+      }
+      answerTrace = trace;
+      history.push({question,answer:result.body});
+      answers.append(turn,article(result));
+      turn.focus();
+      input.value = "";
+      showPrompts(result.questions);
+      error.textContent = "";
+    } catch (e) {
+      error.textContent = e.message;
+    } finally {
+      asking = false;
+      input.disabled = submit.disabled = false;
+    }
+  }
+  async function update() {
+    if (attached && !home.isConnected) {
+      window.removeEventListener("hashchange",selectOccurrence);
+      return;
+    }
+    attached ||= home.isConnected;
+    const version = ++updateVersion;
+    try {
+      const trace = workflow && anchor.get("recommendation");
+      const state = await api("ambient",workflow ? {workflow,...(trace && {trace})} : {});
+      if (version !== updateVersion) return;
+      const time = state.last_checked ? new Date(state.last_checked*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : null;
+      pending = state.trace_work?.pending || 0;
+      failed = state.trace_work?.analysis_error || 0;
+      unverified = state.trace_work?.unverified_recommendation || 0;
+      const incomplete = state.trace_work?.insufficient_capture || 0;
+      stateLine.textContent = [state.state,state.model,pending && plural(pending,"trace") + " pending",
+        failed && plural(failed,"review") + " failed", unverified && plural(unverified,"suggestion") + " withheld",
+        incomplete && plural(incomplete,"request") + " with insufficient evidence",
+        time ? "Checked " + time : null].filter(Boolean).join(" · ");
+      const signature = JSON.stringify([Boolean(pending),Boolean(failed),Boolean(unverified),
+        state.briefs.map(b => [b.workflow,b.trace,b.updated,b.occurrence_count])]);
+      if (signature !== last) {
+        last = signature;
+        briefs = state.briefs;
+        renderRecommendations();
+      }
+    } catch (e) {
+      if (version === updateVersion) stateLine.textContent = "Analyst status unavailable · " + e.message;
+    }
+    if (attached && !home.isConnected) window.removeEventListener("hashchange",selectOccurrence);
+    else if (version === updateVersion) poll = setTimeout(update,4000);
+  }
+  function selectOccurrence() {
+    if (!home.isConnected) return;
+    anchor = new URLSearchParams(location.hash.slice(1));
+    selectedCard = workflow && anchor.get("recommendation");
+    error.textContent = "";
+    last = "";
+    clearTimeout(poll);
+    update();
+  }
+  home.updateEvidence = (_impact, updated, setup) => {
+    findings = updated;
+    guidance = setup;
+    renderRecommendations();
+  };
+  renderRecommendations();
+  form.addEventListener("submit",event => {event.preventDefault();askAnalyst(input.value);});
+  if (workflow) window.addEventListener("hashchange",selectOccurrence);
+  stateLine.textContent = "Connecting to the ambient analyst…";
+  update();
   return home;
 }

@@ -2,7 +2,7 @@
 
 use super::{
     matching::{Matcher, Projection},
-    MatchRule, Replay, Trial,
+    Choice, MatchRule, Replay, Trial,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -39,6 +39,8 @@ pub enum Status {
 pub enum Selection<'a> {
     Fields(BTreeMap<String, Value>),
     Capture(&'a str),
+    Presence(bool),
+    ToolCount(usize),
 }
 
 #[derive(Debug, Serialize)]
@@ -62,6 +64,19 @@ enum Key<'a> {
     },
     Unscored,
     Failed,
+}
+
+fn scored<'a>(choice: &'a Choice, projection: Projection<'a>) -> Key<'a> {
+    let (kind, label) = if matches!(projection, Projection::Count(_)) {
+        ("", "")
+    } else {
+        (choice.kind.as_str(), choice.label.as_str())
+    };
+    Key::Scored {
+        kind,
+        label,
+        projection,
+    }
 }
 
 struct Occurrences {
@@ -89,13 +104,12 @@ fn outcomes<'a>(
 ) -> Result<Vec<Bucket<'a>>, String> {
     let rule = report.match_rule.normalized();
     let matcher = Matcher::new(&rule, &report.recorded)?;
-    let recorded = Key::Scored {
-        kind: &report.recorded.kind,
-        label: &report.recorded.label,
-        projection: matcher
+    let recorded = scored(
+        &report.recorded,
+        matcher
             .project(&report.recorded)
             .ok_or("replay rule cannot project the recorded outcome")?,
-    };
+    );
     let conditions = std::iter::once(&report.baseline)
         .chain(report.variants.iter().map(|variant| &variant.trials))
         .chain(report.pair.iter().map(|pair| &pair.trials));
@@ -104,11 +118,7 @@ fn outcomes<'a>(
         for (trial, result) in trials.iter().enumerate() {
             let key = match result {
                 Trial::Completed { choice } => match matcher.project(choice) {
-                    Some(projection) => Key::Scored {
-                        kind: &choice.kind,
-                        label: &choice.label,
-                        projection,
-                    },
+                    Some(projection) => scored(choice, projection),
                     None => Key::Unscored,
                 },
                 Trial::Failed => Key::Failed,
@@ -159,6 +169,20 @@ fn outcomes<'a>(
                     },
                     _,
                 ) => Some(Selection::Capture(value)),
+                (
+                    Key::Scored {
+                        projection: Projection::Presence(value),
+                        ..
+                    },
+                    _,
+                ) => Some(Selection::Presence(*value)),
+                (
+                    Key::Scored {
+                        projection: Projection::Count(value),
+                        ..
+                    },
+                    _,
+                ) => Some(Selection::ToolCount(*value)),
                 _ => None,
             };
             let alternative_id = (status == Status::Alternative).then(|| {

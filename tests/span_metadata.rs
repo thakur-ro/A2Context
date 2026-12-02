@@ -261,6 +261,68 @@ fn leaves_original_evidence_usable_when_request_source_declarations_fail() {
 }
 
 #[test]
+fn user_request_fragments_require_the_user_role_and_exact_request_text() {
+    let task = "Montreal et Québec";
+    let prefix = "Wrapper 🧭\n";
+    let wrapped = format!("{prefix}{task}");
+    let body = json!({"messages":[{"role":"system","content":wrapped},
+        {"role":"user","content":[{"type":"text","text":wrapped}]}]});
+    let responses =
+        json!({"input":[{"role":"user","content":[{"type":"input_text","text":wrapped}]}]});
+    let direct = json!({"input":wrapped});
+    for (request, pointer, role, start, valid) in [
+        (
+            &body,
+            "/messages/1/content/0/text",
+            "user",
+            prefix.len(),
+            true,
+        ),
+        (
+            &responses,
+            "/input/0/content/0/text",
+            "user",
+            prefix.len(),
+            true,
+        ),
+        (&direct, "/input", "user", prefix.len(), true),
+        (&body, "/messages/0/content", "user", prefix.len(), false),
+        (
+            &body,
+            "/messages/1/content/0/text",
+            "system",
+            prefix.len(),
+            false,
+        ),
+        (
+            &body,
+            "/messages/1/content/0/text",
+            "user",
+            prefix.len() - 2,
+            false,
+        ),
+    ] {
+        let mut export = otlp_export(&json!({"version":1,"request_sources":[{
+            "id":"task","source_id":"app/task","kind":"user_request","role":role,
+            "request_fragment":{"pointer":pointer,"text_range":{
+                "start_byte":start,"end_byte":prefix.len()+task.len()}}
+        }]}));
+        set_otlp_attribute(&mut export, "a2context.request.body", request.to_string());
+        let runs = otlp::import(&export).unwrap();
+        let call = &runs[0].calls[0];
+        let projected = call.context.iter().find(|row| row.kind == "user_request");
+        assert_eq!(
+            projected.and_then(|row| row.text.as_deref()),
+            valid.then_some(task)
+        );
+        assert!(call
+            .context
+            .iter()
+            .any(|row| row.evidence.field == "gen_ai.input.messages"));
+    }
+}
+
+#[test]
 fn does_not_use_metadata_inherited_from_a_different_langsmith_run() {
     let parent = langsmith_export();
     let mut child = parent.clone();

@@ -1,6 +1,9 @@
 //! Inventory the recorded input and locate exact matches in captured requests.
 
-use crate::{Availability, Call, ContextItem, Evidence, Run, TextRange};
+use crate::{
+    document_handoffs::request::{received_user_messages, Location},
+    Availability, Call, ContextItem, Evidence, Run, TextRange,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -139,10 +142,154 @@ pub fn request_field_matches<'a>(
         .collect())
 }
 
+/// OTLP captures a tool reply inside a part envelope. A chat request carries its payload alone.
+pub(super) fn tool_message_field<'a>(
+    call: &'a Call,
+    item: &ContextItem,
+    request: &Value,
+) -> Option<(String, &'a str)> {
+    if item.kind != "tool_call_response"
+        || item.role.as_deref() != Some("tool")
+        || item.availability != Availability::Included
+        || item.request_fragment.is_some()
+        || item.evidence.field != "gen_ai.input.messages"
+        || item.evidence.part_index != Some(0)
+    {
+        return None;
+    }
+    let index = item.evidence.message_index?;
+    let mut results = call
+        .tool_results
+        .iter()
+        .filter(|r| r.evidence == item.evidence);
+    let result = results.next()?;
+    let payload = result.outcome.as_ref()?.as_str()?;
+    let envelope: Value = serde_json::from_str(item.text.as_deref()?).ok()?;
+    let messages = request.get("messages")?.as_array()?;
+    let message = messages.get(index)?;
+    if results.next().is_some()
+        || result.tool_call_id.is_empty()
+        || envelope["type"] != "tool_call_response"
+        || envelope["id"] != result.tool_call_id
+        || envelope["response"] != payload
+        || message["role"] != "tool"
+        || message["tool_call_id"] != result.tool_call_id
+        || message["content"] != payload
+        || messages
+            .iter()
+            .filter(|m| m["role"] == "tool" && m["tool_call_id"] == result.tool_call_id)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some((format!("/messages/{index}/content"), payload))
+}
+
+pub(super) fn user_part_fields<'call, 'request>(
+    call: &'call Call,
+    request: &'request Value,
+) -> HashMap<&'call str, (String, &'request str)> {
+    received_user_messages(call)
+        .into_iter()
+        .filter_map(|message| {
+            let text = message.text?;
+            let Location::Unique { pointer, .. } = message.location else {
+                return None;
+            };
+            let payload = request.pointer(&pointer)?.as_str()?;
+            (payload == text).then_some((message.item, (pointer, payload)))
+        })
+        .collect()
+}
+
+pub(super) struct ReceivedToolMessage<'a, 'r> {
+    pub received: &'a crate::ToolResult,
+    pub item: &'a ContextItem,
+    pub pointer: String,
+    pub payload: &'a str,
+    pub tool: &'r str,
+    pub question: &'r str,
+}
+
+/// Link the final tool input to its declared invocation in the recorded request.
+pub(super) fn received_tool_message<'a, 'r>(
+    call: &'a Call,
+    request: &'r Value,
+) -> Option<ReceivedToolMessage<'a, 'r>> {
+    let [received] = call.tool_results.as_slice() else {
+        return None;
+    };
+    linked_tool_message(call, request, received)
+}
+
+/// Select the result at the final message index even when earlier tool turns remain in history.
+pub(super) fn last_received_tool_message<'a, 'r>(
+    call: &'a Call,
+    request: &'r Value,
+) -> Option<ReceivedToolMessage<'a, 'r>> {
+    let messages = request["messages"].as_array()?;
+    let (last, history) = messages.split_last()?;
+    if last["role"] != "tool" {
+        return None;
+    }
+    let mut matches = call.tool_results.iter().filter(|r| {
+        r.evidence.field == "gen_ai.input.messages"
+            && r.evidence.message_index == Some(history.len())
+    });
+    let received = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    linked_tool_message(call, request, received)
+}
+
+fn linked_tool_message<'a, 'r>(
+    call: &'a Call,
+    request: &'r Value,
+    received: &'a crate::ToolResult,
+) -> Option<ReceivedToolMessage<'a, 'r>> {
+    let item = call
+        .context
+        .iter()
+        .find(|i| i.evidence == received.evidence)?;
+    let (pointer, payload) = tool_message_field(call, item, request)?;
+    let messages = request["messages"].as_array()?;
+    let [history @ .., last] = messages.as_slice() else {
+        return None;
+    };
+    if last["role"] != "tool"
+        || last["tool_call_id"] != received.tool_call_id
+        || request.get("n").is_some_and(|n| n != 1)
+    {
+        return None;
+    }
+    let mut proposals = history
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
+        .filter(|p| p["id"] == received.tool_call_id);
+    let proposal = proposals.next()?;
+    if proposals.next().is_some() || proposal["type"] != "function" {
+        return None;
+    }
+    let tool = proposal["function"]["name"].as_str()?;
+    let question = history.iter().rev().find(|m| m["role"] == "user")?["content"].as_str()?;
+    Some(ReceivedToolMessage {
+        received,
+        item,
+        pointer,
+        payload,
+        tool,
+        question,
+    })
+}
+
 fn match_fields(call: &Call, request: &Value) -> Result<Vec<Vec<RequestField>>, String> {
     let root = request
         .as_object()
         .ok_or("Choose a JSON object containing the inference request.")?;
+    let user_parts = user_part_fields(call, request);
     let candidates: Vec<_> = call
         .context
         .iter()
@@ -248,6 +395,24 @@ fn match_fields(call: &Call, request: &Value) -> Result<Vec<Vec<RequestField>>, 
                 return Vec::new();
             };
             let mut fields = text_paths[text].clone();
+            if let Some((pointer, _)) = user_parts.get(item.id.as_str()) {
+                if !fields.iter().any(|field| &field.pointer == pointer) {
+                    fields.push(RequestField {
+                        pointer: pointer.clone(),
+                        kind: RequestFieldKind::Text,
+                        text_range: None,
+                    });
+                }
+            }
+            if call.recorded_request.is_some() {
+                if let Some((pointer, _)) = tool_message_field(call, item, request) {
+                    fields.push(RequestField {
+                        pointer,
+                        kind: RequestFieldKind::Text,
+                        text_range: None,
+                    });
+                }
+            }
             if let Some(container) = container {
                 fields.extend(container_paths[container].iter().cloned());
             }

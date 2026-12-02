@@ -2,11 +2,13 @@ mod activity_search;
 mod capability;
 mod capture;
 mod citation;
+mod citation_passages;
 mod conflict;
 mod conversation;
 mod dispatch;
 mod findings;
 mod history;
+mod newer_record;
 mod opening;
 mod order;
 mod outcomes;
@@ -15,16 +17,24 @@ mod prefill;
 mod prefix_patterns;
 mod recommendations;
 mod reference_links;
+mod repeated_tool_error;
 mod replacement;
+mod retrieval_slots;
 mod screened;
+mod search_results;
 mod shared_identifiers;
+mod shared_passages;
 mod store;
 mod target_patterns;
 mod targets;
+mod tool_delivery;
+mod tool_dispatch_limit;
+mod tool_errors;
 mod tool_handoffs;
 mod tool_proposal;
 mod tool_reference_score;
 mod variation;
+mod words;
 
 use crate::{
     browser_asset, context_http, evidence_http, header, otlp_http, replay_http,
@@ -40,6 +50,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub use store::quote_reference::record as record_quote_reference;
+pub use store::retrieval_review::{review as review_retrieval_order, Review};
 use store::Store;
 use time::OffsetDateTime;
 use tiny_http::{Method, Request, Response, Server};
@@ -222,13 +234,16 @@ fn start(mut options: Options) -> Result<()> {
                     | "/api/replay-reports"
                     | "/api/activation-reports"
                     | "/api/sidecar/preview"
+                    | "/api/sidecar/check-sqlite-proposal"
                     | "/api/sidecar/check-proposal"
             )
         {
             if demo
                 && !matches!(
                     request.url(),
-                    "/api/sidecar/preview" | "/api/sidecar/check-proposal"
+                    "/api/sidecar/preview"
+                        | "/api/sidecar/check-sqlite-proposal"
+                        | "/api/sidecar/check-proposal"
                 )
             {
                 respond(
@@ -321,9 +336,23 @@ fn work(
                 .store(enqueued.elapsed().as_millis() as usize, Relaxed);
         } else if matches!(
             request.url(),
-            "/api/sidecar/preview" | "/api/sidecar/check-proposal"
+            "/api/sidecar/preview"
+                | "/api/sidecar/check-sqlite-proposal"
+                | "/api/sidecar/check-proposal"
         ) {
-            let reply = if request.url() == "/api/sidecar/check-proposal" {
+            let reply = if request.url() == "/api/sidecar/check-sqlite-proposal" {
+                replay_http::read_json::<a2context::sqlite_proposal::Proposal>(
+                    &mut request,
+                    1024 * 1024,
+                )
+                .map(|input| {
+                    json!(a2context::sqlite_proposal::check(
+                        &input.request,
+                        &input.sql,
+                        &input.sources
+                    ))
+                })
+            } else if request.url() == "/api/sidecar/check-proposal" {
                 replay_http::read_json(&mut request, LIMIT).map(tool_proposal::check)
             } else {
                 replay_http::read_json(&mut request, LIMIT)
@@ -405,7 +434,11 @@ fn route(request: &mut Request, store: &Store, metrics: &Metrics, options: &Opti
             let value = match path {
                 "/api/sidecar/chat-config" => json!({"models":[]}),
                 "/api/sidecar/workflows" => json!({"workflows":store.workflows(&fields)?}),
+                "/api/sidecar/trace-activity" => store.activity(&fields)?,
+                "/api/sidecar/shared-passage-coverage" => store.passage_coverage(&fields)?,
+                "/api/sidecar/search-results" => store.search_results(&fields)?,
                 "/api/sidecar/tool-reference-score" => store.tool_reference_score(&fields)?,
+                "/api/sidecar/tool-delivery-coverage" => store.tool_delivery_coverage(&fields)?,
                 "/api/sidecar/activity-search" => store.search_activity(&fields)?,
                 "/api/sidecar/recent-tool-names" => store.recent_tool_names(&fields)?,
                 "/api/sidecar/health" => json!({
@@ -460,6 +493,104 @@ fn route(request: &mut Request, store: &Store, metrics: &Metrics, options: &Opti
                 "/api/sidecar/token-path" if options.content || demo => {
                     store.token_path(&fields)?
                 }
+                "/api/sidecar/proposal-experiments" if options.content => {
+                    let Some(run) = store.trace(required(&fields, "trace")?)? else {
+                        return Ok(None);
+                    };
+                    let call_id = required(&fields, "call")?;
+                    let Some(call) = run.calls.iter().find(|call| call.id == call_id) else {
+                        return Ok(None);
+                    };
+                    store::retrieval_review::proposal_experiments(&run, call)
+                }
+                "/api/sidecar/retrieval-order-plan" if options.content => {
+                    let Some(run) = store.trace(required(&fields, "trace")?)? else {
+                        return Ok(None);
+                    };
+                    let id = required(&fields, "call")?;
+                    let Some(plan) = run
+                        .calls
+                        .iter()
+                        .find(|c| c.id == id)
+                        .and_then(|c| a2context::replay::retrieval_order::plan(&run, c))
+                    else {
+                        return Ok(None);
+                    };
+                    let mut pack = serde_json::to_value(plan)?;
+                    pack["evidence"] = json!([run]);
+                    pack
+                }
+                "/api/sidecar/catalog-order-plan" if options.content => {
+                    let Some(run) = store.trace(required(&fields, "trace")?)? else {
+                        return Ok(None);
+                    };
+                    let Some(case) = a2context::replay::catalog_order::plan(
+                        &run,
+                        required(&fields, "call")?,
+                        fields.get("alternative").map(String::as_str),
+                    ) else {
+                        return Ok(None);
+                    };
+                    json!({"case":case,"evidence":[run]})
+                }
+                "/api/sidecar/catalog-edit-plan" if options.content => {
+                    let Some(run) = store.trace(required(&fields, "trace")?)? else {
+                        return Ok(None);
+                    };
+                    let Some(plan) =
+                        a2context::replay::catalog::plan(&run, required(&fields, "call")?)
+                    else {
+                        return Ok(None);
+                    };
+                    let mut pack = serde_json::to_value(plan)?;
+                    pack["evidence"] = json!([run]);
+                    pack
+                }
+                "/api/sidecar/retry-source-plan" if options.content => {
+                    let Some(run) = store.trace(required(&fields, "trace")?)? else {
+                        return Ok(None);
+                    };
+                    let Some(plan) =
+                        repeated_tool_error::recorded_plan(&run, required(&fields, "call")?)
+                    else {
+                        return Ok(None);
+                    };
+                    plan
+                }
+                "/api/sidecar/shared-passage-plan" if options.content => {
+                    let Some(run) = store.trace(required(&fields, "trace")?)? else {
+                        return Ok(None);
+                    };
+                    let Some(obs) = store.paired_observation(&run, "shared_passage")? else {
+                        return Ok(None);
+                    };
+                    if obs.call_id != required(&fields, "call")? {
+                        return Ok(None);
+                    }
+                    let Some(plan) = run
+                        .calls
+                        .iter()
+                        .find(|c| c.id == obs.call_id)
+                        .and_then(|c| shared_passages::experiment::plan(&run, c, &obs.detail))
+                    else {
+                        return Ok(None);
+                    };
+                    plan
+                }
+                "/api/sidecar/argument-example-plan" if options.content => {
+                    let Some(run) = store.trace(required(&fields, "trace")?)? else {
+                        return Ok(None);
+                    };
+                    let Some(plan) = tool_proposal::replay_plan(
+                        &run,
+                        required(&fields, "call")?,
+                        required(&fields, "decision")?,
+                        required(&fields, "field")?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    plan
+                }
                 "/api/sidecar/prefix-input" if options.content => {
                     let Some(input) = store.prefix_input(&fields)? else {
                         return Ok(None);
@@ -485,24 +616,109 @@ fn route(request: &mut Request, store: &Store, metrics: &Metrics, options: &Opti
                 }
                 "/api/sidecar/trace" => {
                     let id = required(&fields, "id")?;
-                    let Some(mut run) = store.trace(id)? else {
+                    let include_boundary = fields
+                        .get("workflow_boundary")
+                        .is_some_and(|field| field == "true");
+                    let include_requests = options.content
+                        && fields
+                            .get("request_receipts")
+                            .is_some_and(|field| field == "true");
+                    let Some(store::TraceSnapshot {
+                        mut run,
+                        revision,
+                        workflow_boundary,
+                        request_receipts,
+                        recorded,
+                    }) = store.trace_snapshot(id, include_boundary, include_requests)?
+                    else {
                         return Ok(None);
                     };
                     let reports = store.replays(id)?;
                     let activations = store.activations(id)?;
-                    let mut sources = findings::derive(&run, &reports, &activations)?;
-                    sources.extend(store.shared_identifier(&run)?);
+                    let mut sources =
+                        findings::derive(&run, &reports, &activations, recorded.as_ref())?;
+                    for kind in ["shared_identifier", "shared_passage"] {
+                        sources.extend(store.paired_observation(&run, kind)?);
+                    }
                     let mut prefill_issues = BTreeMap::new();
                     let mut target_checks = BTreeMap::new();
                     let mut prefix_reviews = BTreeMap::new();
-                    let tool_reference_issue = fields
-                        .get("call")
-                        .and_then(|id| {
-                            run.calls
-                                .iter()
-                                .find(|c| c.id == *id || c.span_id.as_ref() == Some(id))
-                        })
-                        .and_then(tool_reference_score::witness);
+                    let captured_call = fields.get("call").and_then(|id| {
+                        run.calls
+                            .iter()
+                            .find(|c| c.id == *id || c.span_id.as_ref() == Some(id))
+                    });
+                    let tool_reference_issue =
+                        captured_call.and_then(tool_reference_score::witness);
+                    let retrieval_evidence = captured_call.map(|call| {
+                        json!(a2context::document_handoffs::request::request_evidence(
+                            &run, call
+                        ))
+                    });
+                    let recent_requests = || {
+                        run.calls
+                            .iter()
+                            .rev()
+                            .filter(|call| call.recorded_request.is_some())
+                            .take(4)
+                    };
+                    let user_messages = if options.content
+                        && fields.get("user_messages").map(String::as_str) == Some("recent")
+                    {
+                        json!(recent_requests()
+                            .flat_map(a2context::document_handoffs::request::received_user_messages)
+                            .collect::<Vec<_>>())
+                    } else {
+                        json!([])
+                    };
+                    let instruction_messages = if options.content
+                        && fields.get("instruction_messages").map(String::as_str) == Some("recent")
+                    {
+                        json!(recent_requests().flat_map(
+                            a2context::document_handoffs::request::received_instruction_messages
+                        ).collect::<Vec<_>>())
+                    } else {
+                        json!([])
+                    };
+                    let recent_tool_results = ["tool_results", "rendered_results"]
+                        .iter()
+                        .any(|key| fields.get(*key).map(String::as_str) == Some("recent"));
+                    let rendered_tool_results = if recent_tool_results {
+                        json!(run
+                            .calls
+                            .iter()
+                            .rev()
+                            .take(4)
+                            .flat_map(|call| tool_handoffs::rendered_by(&run, call))
+                            .collect::<Vec<_>>())
+                    } else {
+                        json!(captured_call
+                            .map(|call| tool_handoffs::rendered_by(&run, call))
+                            .unwrap_or_default())
+                    };
+                    let native_tool_results = json!(if recent_tool_results {
+                        run.calls
+                            .iter()
+                            .rev()
+                            .take(4)
+                            .flat_map(|call| tool_handoffs::native_by(&run, call))
+                            .collect::<Vec<_>>()
+                    } else {
+                        captured_call
+                            .map(|call| tool_handoffs::native_by(&run, call))
+                            .unwrap_or_default()
+                    });
+                    let tool_contracts =
+                        if fields.get("tool_arguments").map(String::as_str) == Some("recent") {
+                            tool_proposal::recent_contracts(&run)
+                        } else {
+                            Vec::new()
+                        };
+                    let reference_tools = fields
+                        .get("reference_lookup")
+                        .filter(|name| name.len() <= 100)
+                        .map(|name| tool_handoffs::reference_tools(&run, name))
+                        .unwrap_or_default();
                     for call in &mut run.calls {
                         if call.prefill_probe.is_some()
                             && !sources
@@ -531,6 +747,8 @@ fn route(request: &mut Request, store: &Store, metrics: &Metrics, options: &Opti
                         }
                         call.prefill_probe = None;
                         call.recorded_request = None;
+                        call.answer_check = None;
+                        call.native_tool_definition = None;
                     }
                     let selected = match fields.get("call") {
                         Some(id) => run
@@ -542,8 +760,32 @@ fn route(request: &mut Request, store: &Store, metrics: &Metrics, options: &Opti
                     let received_results = selected
                         .map(|call| tool_handoffs::received_by(&run, call))
                         .unwrap_or_default();
-                    json!({"trace":run, "tool_reference_issue":tool_reference_issue, "received_tool_results":received_results, "prefix_reviews":prefix_reviews, "target_checks":target_checks, "prefill_issues":prefill_issues, "findings":sources, "activation_reports": activations.len(),
-                        "replay_reports": reports.len()})
+                    let argument_handoffs =
+                        if fields.get("tool_arguments").map(String::as_str) == Some("recent") {
+                            run.calls
+                                .iter()
+                                .rev()
+                                .filter(|call| call.decisions.iter().any(|d| d.kind == "tool_call"))
+                                .take(4)
+                                .flat_map(|call| a2context::tool_arguments::handoffs(&run, call))
+                                .collect()
+                        } else {
+                            selected
+                                .map(|call| a2context::tool_arguments::handoffs(&run, call))
+                                .unwrap_or_default()
+                        };
+                    let mut response = json!({"trace":run, "revision":revision, "retrieval_evidence":retrieval_evidence, "user_messages": user_messages, "tool_reference_issue":tool_reference_issue, "received_tool_results":received_results, "rendered_tool_results":rendered_tool_results, "tool_argument_handoffs":argument_handoffs, "tool_contracts":tool_contracts, "reference_tools":reference_tools, "prefix_reviews":prefix_reviews, "target_checks":target_checks, "prefill_issues":prefill_issues, "findings":sources, "activation_reports": activations.len(),
+                        "replay_reports": reports.len(),"native_tool_results":native_tool_results});
+                    if include_boundary {
+                        response["workflow_boundary"] = json!(workflow_boundary);
+                    }
+                    if fields.contains_key("instruction_messages") {
+                        response["instruction_messages"] = instruction_messages;
+                    }
+                    if include_requests {
+                        response["request_receipts"] = json!(request_receipts);
+                    }
+                    response
                 }
                 "/api/sidecar/preview-example" => {
                     let raw = match fields.get("scenario").map(String::as_str) {

@@ -6,7 +6,7 @@ use crate::{
     replay::{
         matching::{Matcher, Projection},
         probe_patterns::{self, Kind, Measure, Observation},
-        sha256, Operation, SamplingDesign,
+        sha256, MatchRule, Operation, SamplingDesign,
     },
     turn_evidence::excerpt,
     Run,
@@ -92,9 +92,16 @@ fn target(measurement: &Measurement<'_>) -> Result<(String, &'static str, Value)
         Projection::Label => ("kind_and_label", Value::Null),
         Projection::Exact(value) => ("exact", json!(value)),
         Projection::Fields(values) => ("outcome_fields", json!(values)),
+        Projection::Presence(value) => ("text_presence", json!(value)),
         Projection::Capture(value) => ("text_capture", json!(value)),
+        Projection::Count(value) => ("tool_count", json!(value)),
     };
-    let key = canonical_json(&json!((&expected.kind, &expected.label, rule, &outcome)));
+    let (choice_kind, label) = if rule == MatchRule::ToolCount {
+        ("", "")
+    } else {
+        (expected.kind.as_str(), expected.label.as_str())
+    };
+    let key = canonical_json(&json!((choice_kind, label, rule, &outcome)));
     Ok((sha256(key.as_bytes()), kind, outcome))
 }
 

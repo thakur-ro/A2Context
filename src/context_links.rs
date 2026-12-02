@@ -75,10 +75,13 @@ pub(crate) fn tool_definition_name<'a>(
 }
 
 pub(crate) fn link_run(run: &Run) -> Vec<ContextLink<'_>> {
-    let mut earlier_tools = BTreeMap::new();
+    let mut conversations = BTreeMap::new();
     let mut links = Vec::new();
     for call in &run.calls {
-        links.extend(link_call(&run.id, call, &earlier_tools));
+        let earlier_tools = conversations
+            .entry(run.conversation_scope(&call.id))
+            .or_default();
+        links.extend(link_call(&run.id, call, earlier_tools));
         for decision in call
             .decisions
             .iter()

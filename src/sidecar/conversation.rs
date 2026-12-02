@@ -10,7 +10,7 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS conversation_calls (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS observations_by_call ON observations(trace_id,call_id);";
 
-fn excerpt(text: &str) -> String {
+pub(super) fn excerpt(text: &str) -> String {
     let mut chars = text.chars();
     let first: String = chars.by_ref().take(240).collect();
     if chars.clone().take(121).count() <= 120 {

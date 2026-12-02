@@ -4,6 +4,8 @@
 
 A2Context runs beside your application in development or production. Connect its telemetry to see supported findings directly from usage, without writing test cases or configuring a judge. Follow a finding to the instructions, messages or tool activity behind it. When a controlled experiment is available, you can also see what changed.
 
+For a live briefing, run the ambient analyst beside the sidecar. It reads changes in captured activity, picks evidence to investigate, and suggests questions you can ask about that workflow. [Run the ambient analyst](docs/chat-canvas.md#run-the-ambient-analyst)
+
 **Start here** · [Try the demo](#try-the-demo) · [Check a request before inference](docs/getting-started.md#check-one-request-before-inference) · [Connect your application](docs/getting-started.md#instrument-your-application)
 
 ## Try the demo
@@ -45,27 +47,33 @@ config:
 ---
 flowchart TB
     accTitle: A2Context sidecar and inference paths
-    accDescr: The application owns inference and tool execution. It exports captured traces asynchronously and can request a synchronous preview. The sidecar checks captured context and verifies reports from a separate experiment runner. SQLite backs the recommendations dashboard, where an engineer can prepare another test.
+    accDescr: The application owns inference and tools and exports traces asynchronously. The Rust receiver stores evidence and findings. An optional background analyst reads new evidence and stores its briefings separately. The dashboard links both types of recommendation to their evidence. Engineers can run controlled comparisons separately.
 
     App["LLM application<br/>Runs inference and tools"]
     Runner["Experiment runner<br/>Tests a source edit"]
-    Worker["A2Context sidecar<br/>Context and report checks"]
+    Worker["Rust sidecar<br/>OTLP receiver, checks, and API"]
     Store[("SQLite<br/>Evidence and findings")]
     Dashboard["Recommendations<br/>Dashboard and API"]
+    Analyst["Optional ambient analyst<br/>Background evidence review"]
+    Model["Configured model endpoint"]
+    Reviews[("SQLite<br/>Queue and briefings")]
 
     App -->|"Async OTLP/HTTP"| Worker
     App <-.->|"Optional preview"| Worker
     Runner -.->|"Replay or probe report"| Worker
     Worker --> Store --> Dashboard
+    Worker -->|"Trace revisions and evidence"| Analyst
+    Analyst <-->|"Budgeted model review"| Model
+    Analyst --> Reviews --> Dashboard
     Dashboard -.->|"Engineer prepares a test"| Runner
 
     classDef workflow fill:#f0f3f7,stroke:#8293ab,color:#253448
     classDef analysis fill:#e9eff8,stroke:#6b83a5,color:#182c45
-    class App,Runner workflow
-    class Worker,Store,Dashboard analysis
+    class App,Runner,Model workflow
+    class Worker,Store,Dashboard,Analyst,Reviews analysis
 ```
 
-Your application controls inference, authorization, and tool execution. Background analysis makes zero model calls. A preview can flag a missing or conflicting source before dispatch. To measure which source changed a proposed answer or tool call, run a controlled edit separately and attach the report. [Request paths and evidence limits](docs/architecture.md#sidecar-architecture)
+Your application controls inference, authorization, and tool execution. The Rust receiver makes zero model calls. The optional ambient analyst uses a separate budget to review new activity and suggest investigations. A preview can flag a missing or conflicting source before dispatch. To measure how a source edit affects an answer or tool call, run a controlled experiment separately and attach the result. [Request paths and evidence limits](docs/architecture.md#sidecar-architecture)
 
 Build the container and verify that traces survive a restart with `make verify-image`. A local OpenTelemetry Collector can send the same spans to A2Context and your existing observability backend. [Deployment](DEPLOYMENT.md) · [Collector setup](docs/sidecar.md#fan-out-without-changing-observability-platforms) · [Staging checks](docs/validation.md)
 

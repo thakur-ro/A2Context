@@ -2,6 +2,19 @@
 use super::findings::{source_set_id, Observation};
 use a2context::{replay, Run};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+pub(super) fn proposed_tools(trials: &[replay::Trial]) -> BTreeMap<&str, usize> {
+    let mut tools = BTreeMap::new();
+    for trial in trials {
+        if let replay::Trial::Completed { choice } = trial {
+            if choice.kind == "tool_call" {
+                *tools.entry(choice.label.as_str()).or_default() += 1;
+            }
+        }
+    }
+    tools
+}
 
 pub(super) fn preview(choice: &replay::Choice) -> Value {
     let text = choice
@@ -15,7 +28,11 @@ pub(super) fn preview(choice: &replay::Choice) -> Value {
     if truncated {
         preview.push('…');
     }
-    json!({"kind":choice.kind,"label":choice.label,"outcome_preview":preview,"truncated":truncated})
+    let mut result = json!({"kind":choice.kind,"label":choice.label,"outcome_preview":preview,"truncated":truncated});
+    if choice.kind == "tool_calls" {
+        result["proposal_count"] = json!(choice.tool_count());
+    }
+    result
 }
 
 pub(super) fn consistent(trials: &[replay::Trial]) -> Option<&replay::Choice> {
@@ -24,6 +41,21 @@ pub(super) fn consistent(trials: &[replay::Trial]) -> Option<&replay::Choice> {
         replay::Trial::Completed { choice } if trials.iter().all(|t| t == first) => Some(choice),
         _ => None,
     }
+}
+
+pub(super) fn stable_tool_count(trials: &[replay::Trial]) -> Option<usize> {
+    let replay::Trial::Completed { choice } = trials.first()? else {
+        return None;
+    };
+    let count = choice.tool_count()?;
+    trials
+        .iter()
+        .all(|trial| {
+            matches!(trial,
+                replay::Trial::Completed { choice } if choice.tool_count() == Some(count)
+            )
+        })
+        .then_some(count)
 }
 
 /// Store a pair only when every trial completed and agreed within each arm.

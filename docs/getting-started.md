@@ -2,6 +2,8 @@
 
 You can check one request before inference or run a receiver that finds patterns across conversations. Both paths use the exchange workflow from the demo. Start in the checkout with stable Rust and your platform’s C build tools. If the demo is still running, press Ctrl+C in its terminal. [Run the recorded demo](../README.md#try-the-demo)
 
+To have a model review new activity in the background, start the companion after the receiver. [Set up the ambient analyst](chat-canvas.md#run-the-ambient-analyst)
+
 ## Send the sample to a running sidecar
 
 From the checkout, start a receiver in a new directory or choose an unused database filename. The sample contains synthetic customer inputs, so you can enable content capture to see the conflicting source text.
@@ -75,8 +77,12 @@ cargo run --locked -- sidecar --db first-workflow.sqlite
    export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:8040/v1/traces
    ```
 
-2. **Identify the call.** On the model span, set `gen_ai.operation.name` (for example, `chat`), `gen_ai.request.model` and a stable `gen_ai.conversation.id`. Send one staging request, then check `coverage.inference_spans` at `/api/sidecar/health`.
-3. **Name the inputs you want to compare.** For this step, use the capture-enabled staging receiver above with a separate database and redacted inputs. At request assembly, record the messages and attach `a2context.context.semantics` to that span. In the example, `approval_inputs` takes the two structured values the workflow already has and anchors each declaration to the message part it generated. Replace those inputs with yours. Check that `coverage.with_rules` increases and open the resulting recommendation when the two known values disagree. [Working instrumentation](../examples/exchange-approval/first_span.py) · [Adapter reference](guide.md#check-the-advertised-tools-before-inference)
+2. **Identify the call.** An OpenInference instrumentor can record the model span and its messages for you. If you emit OpenTelemetry GenAI spans yourself, set `gen_ai.operation.name` (for example, `chat`), `gen_ai.request.model` and a stable `gen_ai.conversation.id`. Send one staging request, then check `coverage.inference_spans` at `/api/sidecar/health`. [Connect an Agno agent](sidecar.md#connect-an-agno-agent)
+3. **Enable analysis in staging.** Use the capture-enabled receiver above with a separate database and redacted inputs. To have the companion review new activity automatically, start it beside the receiver. [Run the ambient analyst](chat-canvas.md#run-the-ambient-analyst)
+
+When the application formats, filters, or replaces a model reply before returning it, record the original task and returned reply on the existing workflow span. These two attributes let an investigation cite what the user asked and what they received. [Record the application task and reply](sidecar.md#record-the-application-task-and-reply)
+
+You can also label specific context sources and declare checks for the values you already track. The exchange sender's `approval_inputs` anchors two declared values to the message parts that supplied them. [Working instrumentation](../examples/exchange-approval/first_span.py) · [Source declarations](guide.md#check-the-advertised-tools-before-inference)
 
 In metadata-only mode, **Telemetry received** confirms delivery and shows the count of received inference spans. To check the container, storage and exporter before shipping, run the deployment checks. [Verify the shipping image](../DEPLOYMENT.md#check-the-shipping-image-locally)
 

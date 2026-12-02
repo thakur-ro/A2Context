@@ -49,7 +49,7 @@ with TemporaryDirectory() as tmp, server(Path(sys.argv[1]).resolve(),Path(tmp)/"
         send_traces(base, sample_batch)
     health = get(base, "health")
     assert not health["content_capture"]
-    assert health["coverage"] == {"traces":3, "inference_spans":3, "with_inputs":0, "with_request":0, "with_rules":0}
+    assert health["coverage"] == {"traces":3, "inference_spans":3, "with_inputs":0, "with_request":0, "with_rules":0,"with_request_and_output":0}
     assert not get(base, "findings")["rows"]
 with TemporaryDirectory() as tmp, server(Path(sys.argv[1]).resolve(),Path(tmp)/"exchange.sqlite","--capture-content") as base:
     send_traces(base, sample_batch)

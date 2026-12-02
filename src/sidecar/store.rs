@@ -1,9 +1,15 @@
+mod expansion_review;
 mod prefix;
+pub(super) mod quote_reference;
+mod render_review;
+pub(super) mod retrieval_review;
 
 use super::{findings, recommendations};
 use crate::{report_store::Report, Result};
 use a2context::{activation, otlp, replay, Run};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,10 +21,51 @@ const MAX_TRACE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPORT_BYTES_PER_TRACE: usize = 4 * 1024 * 1024;
 const PAGE: usize = 15;
-const DATABASE_VERSION: i64 = 41;
+const DATABASE_VERSION: i64 = 117;
 
 pub struct Store(Connection);
 type Rejected = (u16, String);
+
+pub(super) struct TraceSnapshot {
+    pub run: Run,
+    pub revision: Option<i64>,
+    pub workflow_boundary: Option<otlp::WorkflowBoundary>,
+    pub request_receipts: Option<Value>,
+    pub recorded: Option<otlp::StoredTrace>,
+}
+
+// Earlier GenAI imports flattened a tool object's optional content field. Restore the
+// original declarations before citing a JSON pointer inside their normalized values.
+fn restore_tool_definitions(tx: &Transaction<'_>, run: &mut Run) -> Result<()> {
+    let Some(trace) = run.id.strip_prefix("otlp:") else {
+        return Ok(());
+    };
+    if !run.calls.iter().any(|c| {
+        c.recorded_request.is_none()
+            && c.decisions.iter().any(|d| d.kind == "tool_call")
+            && c.context
+                .iter()
+                .any(|i| i.evidence.field == "gen_ai.tool.definitions")
+    }) {
+        return Ok(());
+    }
+    let raw: Option<String> =
+        tx.query_row("SELECT raw FROM traces WHERE id=?1", [&run.id], |row| {
+            row.get(0)
+        })?;
+    let Some(raw) = raw else { return Ok(()) };
+    let stored: otlp::StoredTrace = serde_json::from_str(&raw)?;
+    if let Some(rebuilt) = stored.normalize(trace)? {
+        if rebuilt != *run {
+            tx.execute(
+                "UPDATE traces SET run=?1 WHERE id=?2",
+                params![serde_json::to_string(&rebuilt)?, run.id],
+            )?;
+            *run = rebuilt;
+        }
+    }
+    Ok(())
+}
 
 fn supported_version(db: &Connection) -> Result<i64> {
     let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
@@ -63,13 +110,25 @@ impl Store {
              CREATE TABLE IF NOT EXISTS traces (
                  id TEXT PRIMARY KEY, seen INTEGER NOT NULL, start INTEGER, org TEXT, user TEXT, thread TEXT,
                  thread_key TEXT, workflow TEXT, source TEXT, metadata TEXT NOT NULL,
-                 raw TEXT, run TEXT, calls INTEGER NOT NULL, with_inputs INTEGER NOT NULL, with_request INTEGER NOT NULL, with_rules INTEGER NOT NULL
+                 raw TEXT, run TEXT, calls INTEGER NOT NULL, with_inputs INTEGER NOT NULL, with_request INTEGER NOT NULL, with_rules INTEGER NOT NULL, paired_outputs INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS traces_seen ON traces(seen);
              CREATE INDEX IF NOT EXISTS traces_owner ON traces(org,user,workflow,start);
              CREATE INDEX IF NOT EXISTS traces_thread ON traces(thread_key,start);
              CREATE INDEX IF NOT EXISTS traces_coverage ON traces(workflow,org,user,thread_key,start,id,calls,with_inputs,with_request,with_rules)
                  WHERE run IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS trace_activity (
+                 revision INTEGER PRIMARY KEY AUTOINCREMENT,
+                 trace_id TEXT NOT NULL UNIQUE REFERENCES traces(id) ON DELETE CASCADE
+             );
+             CREATE TABLE IF NOT EXISTS activity_stream (
+                 id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL
+             );
+             INSERT OR IGNORE INTO activity_stream VALUES (1,lower(hex(randomblob(16))));
+             CREATE TABLE IF NOT EXISTS activity_retention (
+                 id INTEGER PRIMARY KEY CHECK(id=1), cutoff INTEGER NOT NULL
+             );
+             INSERT OR IGNORE INTO activity_retention VALUES (1,0);
              CREATE TABLE IF NOT EXISTS metadata (
                  trace_id TEXT REFERENCES traces(id) ON DELETE CASCADE, key TEXT, value TEXT, PRIMARY KEY(trace_id,key)
              );
@@ -79,6 +138,8 @@ impl Store {
                  group_id TEXT, observed INTEGER, detail TEXT, PRIMARY KEY(trace_id,n)
              );
              CREATE INDEX IF NOT EXISTS observations_type ON observations(kind,group_id,observed);
+             CREATE INDEX IF NOT EXISTS observations_group ON observations(group_id);
+             CREATE INDEX IF NOT EXISTS observations_previous_group ON observations(json_extract(detail,'$.previous_group')) WHERE json_extract(detail,'$.previous_group') IS NOT NULL;
              CREATE INDEX IF NOT EXISTS observations_factor ON observations(json_extract(detail,'$.factor'),observed);
              CREATE INDEX IF NOT EXISTS observations_prior ON observations(json_extract(detail,'$.prior.partition'),
                 observed DESC,trace_id,n) WHERE json_extract(detail,'$.prior.partition') IS NOT NULL;
@@ -96,9 +157,28 @@ impl Store {
                  PRIMARY KEY(trace_id,kind,call_id,decision_id,id)
              );",
         )?;
+        let has_outputs: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('traces') WHERE name='paired_outputs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_outputs {
+            db.execute(
+                "ALTER TABLE traces ADD COLUMN paired_outputs INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        db.execute_batch(quote_reference::SCHEMA)?;
         db.execute_batch(super::tool_reference_score::SCHEMA)?;
+        db.execute_batch(super::tool_delivery::SCHEMA)?;
+        super::tool_reference_score::ensure_pointer(&db)?;
+        db.execute_batch(super::search_results::SCHEMA)?;
+        db.execute_batch(render_review::SCHEMA)?;
         db.execute_batch(super::capability::SCHEMA)?;
         db.execute_batch(super::shared_identifiers::SCHEMA)?;
+        db.execute_batch(super::shared_passages::SCHEMA)?;
+        db.execute_batch(super::retrieval_slots::SCHEMA)?;
+        db.execute_batch(super::newer_record::SCHEMA)?;
         db.execute_batch(super::capture::SCHEMA)?;
         db.execute_batch(super::conversation::SCHEMA)?;
         db.execute_batch(super::activity_search::SCHEMA)?;
@@ -108,8 +188,20 @@ impl Store {
         Ok(Self(db))
     }
 
+    pub fn search_results(&self, filters: &BTreeMap<String, String>) -> Result<Value> {
+        super::search_results::summary(&self.0, filters, true)
+    }
+
+    pub fn passage_coverage(&self, filters: &BTreeMap<String, String>) -> Result<Value> {
+        super::shared_passages::coverage(&self.0, filters)
+    }
+
     pub fn tool_reference_score(&self, filters: &BTreeMap<String, String>) -> Result<Value> {
         super::tool_reference_score::score(&self.0, filters)
+    }
+
+    pub fn tool_delivery_coverage(&self, filters: &BTreeMap<String, String>) -> Result<Value> {
+        super::tool_delivery::coverage(&self.0, filters)
     }
 
     pub fn bind_policy(&self, capture: bool, keys: &BTreeSet<String>) -> Result<()> {
@@ -134,15 +226,25 @@ impl Store {
     }
 
     pub fn purge(&self, cutoff: i64) -> Result<usize> {
-        let tx = self.0.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        let dated = super::newer_record::expiring(&tx, cutoff)?;
+        let slots = super::retrieval_slots::expiring(&tx, cutoff)?;
         let removed = super::shared_identifiers::purge(&tx, cutoff)?;
+        super::retrieval_slots::after_purge(&tx, &slots)?;
+        super::newer_record::refresh_all(&tx, dated)?;
+        tx.execute(
+            "UPDATE activity_retention SET cutoff=max(cutoff,?1) WHERE id=1",
+            [cutoff],
+        )?;
         tx.commit()?;
         Ok(removed)
     }
 
     pub(super) fn backfill_activity_search(&mut self) -> Result<bool> {
         const BATCH: usize = 24;
-        let tx = self.0.transaction()?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(cursor) = super::activity_search::cursor(&tx)? else {
             return Ok(false);
         };
@@ -210,7 +312,10 @@ impl Store {
         policy: &otlp::CapturePolicy<'_>,
         now: i64,
     ) -> std::result::Result<(), Rejected> {
-        let tx = self.0.transaction().map_err(storage)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
         let mut load_failed = false;
         let mut loaded_bytes = 0;
         let batch = otlp::prepare_stored(doc, policy, |id| {
@@ -244,6 +349,8 @@ impl Store {
         .map_err(|error| {
             if load_failed {
                 storage(error)
+            } else if error == otlp::CATALOG_EXPANSION_LIMIT {
+                (413, error)
             } else {
                 (400, error)
             }
@@ -312,7 +419,10 @@ impl Store {
         report: &T,
         now: i64,
     ) -> std::result::Result<bool, Rejected> {
-        let tx = self.0.transaction().map_err(storage)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
         let location = report.location();
         let run = load_run(&tx, &location.run_id).map_err(storage)?.ok_or((
             409,
@@ -355,6 +465,9 @@ impl Store {
         )
         .map_err(storage)?;
         refresh_findings(&tx, &run).map_err(storage)?;
+        if T::DIRECTORY == "replay-reports" {
+            super::shared_identifiers::compare(&tx, &run.id).map_err(storage)?;
+        }
         tx.commit().map_err(storage)?;
         Ok(true)
     }
@@ -370,13 +483,372 @@ impl Store {
         if version < 35 {
             self.upgrade_previous_indexes(version)?;
         }
-        if version < 36 {
+        if version < 98 {
             super::tool_reference_score::backfill(&mut self.0)?;
         }
-        self.backfill_context_claims(version)?;
+        if version < 48 {
+            self.backfill_context_claims(version)?;
+        }
+        if version < 49 {
+            self.refresh_observations_of_kind("replacement", None)?;
+        }
+        if version < 50 {
+            self.refresh_observations_of_kind("replay", Some("kind_and_label"))?;
+        }
+        if version < 51 {
+            self.refresh_captured_where(
+                "instr(run,'sqlite_create_table')>0 OR instr(run,'sqlite_rendered_table')>0",
+            )?;
+        }
+        if version < 57 {
+            self.refresh_captured_where("instr(run,'\"kind\":\"tool_call_response\"')>0")?;
+        }
+        if version == 57 {
+            self.refresh_captured_where("instr(run,'\"returned_exception\"')>0")?;
+        }
+        if version < 56 {
+            self.refresh_observations_of_kind("replay", Some("text_capture"))?;
+        }
+        if version < 73 {
+            self.refresh_captured_where("instr(run,'Error:')>0")?;
+        }
+        if version < 74 {
+            self.refresh_captured_where("instr(run,'Error executing tool ')>0")?;
+        }
+        if version < 72 {
+            self.refresh_captured_where("instr(run,'\"retrieval\":{')>0")?;
+        }
+        if version < 71 {
+            self.refresh_observations_of_kind("replay", None)?;
+        }
+        if version < 67 {
+            self.backfill_paired_outputs()?;
+        }
+        if version < 66 {
+            self.refresh_captured_where("instr(run,'\"kind\":\"model_output\"')>0")?;
+        }
+        if (66..68).contains(&version) {
+            self.refresh_observations_of_kind("answer_field", None)?;
+        }
+        if version < 76 {
+            self.backfill_retrieval_inputs(version)?;
+        }
+        if version < 86 {
+            self.restore_receipts("a2context.tool.native_definition", false)?;
+        }
+        if version < 87 {
+            self.refresh_captured_where(
+                "instr(run,'\"completed_choice\":{\"reason\":\"stop\"')>0 AND instr(run,'\"decisions\":[]')>0",
+            )?;
+        }
+        if version < 96 {
+            self.restore_receipts("finish_reason", false)?;
+        }
+        if version == 96 {
+            self.refresh_captured_where(
+                "instr(run,'\"prompt_processing\"')>0 AND instr(run,'\"output_limit\"')>0",
+            )?;
+        }
+        if version < 93 {
+            self.restore_receipts("\"exception\":{", false)?;
+        }
+        if version < 94 {
+            self.restore_workflow_scope()?;
+        }
+        if version < 95 {
+            self.refresh_captured_where("instr(run,'parallel_tool_calls')>0")?;
+        }
+        if version < 82 {
+            self.restore_receipts("render_check", false)?;
+        }
+        if version < 83 {
+            self.0.execute(
+                "INSERT INTO trace_activity(trace_id) SELECT t.id FROM traces t
+                 WHERE t.run IS NOT NULL AND NOT EXISTS(SELECT 1 FROM trace_activity a WHERE a.trace_id=t.id)
+                 ORDER BY t.seen,t.start,t.id DESC",
+                [],
+            )?;
+        }
+        if version < 84 {
+            self.restore_receipts("gen_ai.tool.call.arguments", false)?;
+        }
+        if version < 88 {
+            self.restore_receipts("input.documents.", false)?;
+        }
+        if version < 89 {
+            self.restore_receipts("execute_tool ", true)?;
+        }
+        if version < 90 {
+            self.restore_receipts("tool_call", false)?;
+        }
+        if version < 81 {
+            self.restore_receipts("RETRIEVER", false)?;
+            self.0.execute("INSERT OR REPLACE INTO search_results
+                SELECT t.id,c.call_id,j.value->>'$.retrieval.reported_count.value',j.value->>'$.retrieval.reported_count.evidence.field'
+                FROM traces t,json_each(t.run,'$.calls') j JOIN captured_calls c ON c.trace_id=t.id AND c.call_id=j.value->>'$.id'
+                WHERE json_type(j.value,'$.retrieval')='object'", [])?;
+        }
+        if version < 79 {
+            self.refresh_observations_of_kind("shared_passage", None)?;
+        }
+        if (60..64).contains(&version) {
+            self.refresh_observations_of_kind("sqlite_column", None)?;
+        }
+        if version < 60 {
+            self.refresh_captured_where(
+                "instr(lower(run),'create table')>0 AND instr(lower(run),'sqlite')>0",
+            )?;
+        }
+        if version < 91 {
+            self.refresh_observations_of_kind("tool_choice", None)?;
+        }
+        if version < 99 {
+            self.refresh_captured_where("instr(run,'function_call_output')>0")?;
+        }
+        if version < 104 {
+            self.refresh_observations_of_kind("citation_passage", None)?;
+        }
+        if version < 107 {
+            self.refresh_captured_where(
+                "instr(run,'\"retrieval\":{')>0 AND instr(run,'json_schema')>0",
+            )?;
+        }
+        if version < 108 {
+            self.refresh_observations_of_kind("missing_tool_argument", None)?;
+        }
+        if version < 109 {
+            self.refresh_observations_of_kind("empty_completion", None)?;
+        }
+        if version < 112 {
+            self.restore_receipts("\"error.type\"", false)?;
+            self.refresh_captured_where(
+                "with_request>0 AND (instr(lower(run),'minimum')>0 OR instr(lower(run),'maximum')>0)",
+            )?;
+            self.refresh_captured_where("instr(run,'\"retrieval\":{')>0 AND EXISTS(SELECT 1 FROM reports p WHERE p.trace_id=traces.id AND p.kind='replay-reports')")?;
+            super::tool_delivery::backfill(&mut self.0)?;
+        }
+        self.refresh_observations_of_kind("tool_error", None)?;
+        if version < 113 {
+            self.refresh_observations_of_kind("inference_error", None)?;
+            self.refresh_observations_of_kind("workflow_error", None)?;
+        }
+        if version < 115 {
+            self.refresh_captured_where("instr(raw,'a2context.tool_dispatch.limit')>0")?;
+        }
+        if version < 116 {
+            self.restore_receipts("\"llm.system\":\"openai\"", false)?;
+        }
+        if version < 117 {
+            self.restore_receipts(".message.tool_call_id", false)?;
+        }
         self.0
             .pragma_update(None, "user_version", DATABASE_VERSION)?;
         Ok(())
+    }
+
+    fn restore_receipts(&mut self, marker: &str, reindex_calls: bool) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let tx = self.0.transaction()?;
+            let mut stmt = tx.prepare("SELECT id,raw,metadata,seen FROM traces WHERE id>? AND run IS NOT NULL AND instr(raw,?2)>0 ORDER BY id LIMIT 16")?;
+            let mut rows = stmt.query(params![after, marker])?;
+            let mut any = false;
+            while let Some(row) = rows.next()? {
+                any = true;
+                after = row.get(0)?;
+                let Some(trace) = after.strip_prefix("otlp:") else {
+                    continue;
+                };
+                let raw = row.get_ref(1)?.as_str()?;
+                let stored: otlp::StoredTrace = serde_json::from_str(raw)?;
+                if let Some(run) = stored.normalize(trace)? {
+                    if reindex_calls {
+                        let indexed: usize = tx.query_row(
+                            "SELECT count(*) FROM captured_calls WHERE trace_id=?1",
+                            [&after],
+                            |row| row.get(0),
+                        )?;
+                        if indexed != run.calls.len() {
+                            save_trace(
+                                &tx,
+                                &after,
+                                Some(&run),
+                                Some((&stored, raw.to_owned())),
+                                &serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+                                row.get(3)?,
+                            )?;
+                        }
+                        continue;
+                    }
+                    tx.execute(
+                        "UPDATE traces SET run=?1 WHERE id=?2",
+                        params![serde_json::to_string(&run)?, after],
+                    )?;
+                    refresh_findings(&tx, &run)?;
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            if !any {
+                return Ok(());
+            }
+        }
+    }
+
+    fn restore_workflow_scope(&mut self) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let tx = self.0.transaction()?;
+            let mut stmt = tx.prepare("SELECT id,raw,seen FROM traces
+                WHERE id>? AND workflow IS NULL AND run IS NOT NULL AND instr(raw,'\"service.name\"')>0
+                ORDER BY id LIMIT 16")?;
+            let mut rows = stmt.query([&after])?;
+            let mut any = false;
+            while let Some(row) = rows.next()? {
+                any = true;
+                after = row.get(0)?;
+                let Some(trace) = after.strip_prefix("otlp:") else {
+                    continue;
+                };
+                let raw = row.get_ref(1)?.as_str()?;
+                let stored: otlp::StoredTrace = serde_json::from_str(raw)?;
+                let metadata = stored.metadata();
+                if metadata.contains_key("service.name") {
+                    let run = stored.normalize(trace)?;
+                    save_trace(
+                        &tx,
+                        &after,
+                        run.as_ref(),
+                        Some((&stored, raw.to_owned())),
+                        &metadata,
+                        row.get(2)?,
+                    )?;
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            if !any {
+                return Ok(());
+            }
+        }
+    }
+
+    fn backfill_retrieval_inputs(&mut self, version: i64) -> Result<()> {
+        let mut cursor = String::new();
+        loop {
+            let tx = self.0.transaction()?;
+            let inputs = {
+                let mut q=tx.prepare("SELECT id,run,metadata,workflow FROM traces WHERE id>? AND workflow IS NOT NULL AND instr(run,'\"retrieval\":{')>0 ORDER BY id LIMIT 16")?;
+                let rows = q.query_map([&cursor], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            for (id, raw, meta, workflow) in inputs {
+                let run = serde_json::from_str(&raw)?;
+                if version < 65 {
+                    super::retrieval_slots::update(&tx, &id, Some(&run), &meta, Some(&workflow))?;
+                }
+                super::newer_record::update(&tx, &id, Some(&run), &meta, Some(&workflow))?;
+                cursor = id;
+            }
+            tx.commit()?;
+        }
+    }
+
+    fn backfill_paired_outputs(&mut self) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let tx = self.0.transaction()?;
+            let mut q = tx.prepare(
+                "SELECT id,run,raw FROM traces WHERE id>? AND with_request>0 ORDER BY id LIMIT 16",
+            )?;
+            let mut rows = q.query([&after])?;
+            let mut processed = false;
+            while let Some(row) = rows.next()? {
+                after = row.get(0)?;
+                let run: Run = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                let raw = row
+                    .get::<_, Option<String>>(2)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()?;
+                let count = run
+                    .calls
+                    .iter()
+                    .filter(|c| is_inference(c, raw.as_ref()) && has_paired_output(c))
+                    .count();
+                tx.execute(
+                    "UPDATE traces SET paired_outputs=?2 WHERE id=?1",
+                    params![after, count],
+                )?;
+                processed = true;
+            }
+            drop(rows);
+            drop(q);
+            tx.commit()?;
+            if !processed {
+                return Ok(());
+            }
+        }
+    }
+
+    fn refresh_captured_where(&mut self, condition: &str) -> Result<()> {
+        let query = format!("SELECT id,run FROM traces WHERE id>? AND with_request>0 AND ({condition}) ORDER BY id LIMIT 16");
+        let mut after = String::new();
+        loop {
+            let tx = self.0.transaction()?;
+            let mut stmt = tx.prepare(&query)?;
+            let mut rows = stmt.query([&after])?;
+            let mut any = false;
+            while let Some(row) = rows.next()? {
+                after = row.get(0)?;
+                let run: Run = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                refresh_findings(&tx, &run)?;
+                any = true;
+            }
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            if !any {
+                return Ok(());
+            }
+        }
+    }
+
+    fn refresh_observations_of_kind(&mut self, kind: &str, match_rule: Option<&str>) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let tx = self.0.transaction()?;
+            let ids = {
+                let mut select = tx.prepare("SELECT DISTINCT trace_id FROM observations WHERE kind=?1 AND trace_id>?2
+                    AND (?3 IS NULL OR json_extract(detail,'$.match_rule.kind')=?3) ORDER BY trace_id LIMIT 16")?;
+                let rows = select
+                    .query_map(params![kind, after, match_rule], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let Some(last) = ids.last() else {
+                return Ok(());
+            };
+            for id in &ids {
+                if kind == "shared_passage" {
+                    super::shared_identifiers::compare(&tx, id)?;
+                } else if let Some(run) = load_run(&tx, id)? {
+                    refresh_findings(&tx, &run)?;
+                }
+            }
+            after.clone_from(last);
+            tx.commit()?;
+        }
     }
 
     fn backfill_context_claims(&mut self, version: i64) -> Result<()> {
@@ -384,14 +856,18 @@ impl Store {
         loop {
             let tx = self.0.transaction()?;
             let mut select = tx.prepare(
-                "SELECT id,run,metadata,workflow FROM traces WHERE id>? AND with_request>0 AND run IS NOT NULL ORDER BY id LIMIT 16",
+                "SELECT id,run,metadata,workflow FROM traces WHERE id>? AND (?2<47 OR instr(run,'\"retrieval\":')>0) AND (with_request>0 OR (?2<42 AND with_inputs>0 AND (instr(run,'llm.tools.')>0 OR instr(run,'gen_ai.tool.definitions')>0))) AND run IS NOT NULL ORDER BY id LIMIT 16",
             )?;
-            let mut rows = select.query([&after])?;
+            let mut rows = select.query(params![&after, version])?;
             let mut visited = false;
             while let Some(row) = rows.next()? {
                 after = row.get(0)?;
-                let run: Run = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
-                if version < 40 {
+                let mut run: Run = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                if version < 42 {
+                    restore_tool_definitions(&tx, &mut run)?;
+                }
+                if version < 40 || (version < 48 && run.calls.iter().any(|c| c.retrieval.is_some()))
+                {
                     super::shared_identifiers::update(
                         &tx,
                         &after,
@@ -400,11 +876,15 @@ impl Store {
                         row.get::<_, Option<String>>(3)?.as_deref(),
                     )?;
                 }
-                super::capability::index(&tx, &run)?;
+                if version < 42 {
+                    super::capability::index(&tx, &run)?;
+                }
                 if run.calls.iter().any(|c| {
                     (version < 39 && super::reference_links::finding(&run, c).is_some())
-                        || (version < 38 && !super::tool_proposal::findings(&run, c).is_empty())
-                        || super::capability::finding(&run, c).is_some()
+                        || (version < 47
+                            && (c.recorded_request.is_some() || version < 42)
+                            && !super::tool_proposal::findings(&run, c).is_empty())
+                        || (version < 42 && super::capability::finding(&run, c).is_some())
                         || (version < 37 && super::citation::finding(&run, c).is_some())
                 }) {
                     refresh_findings(&tx, &run)?;
@@ -550,10 +1030,14 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn shared_identifier(&self, run: &Run) -> Result<Option<findings::Observation>> {
+    pub(super) fn paired_observation(
+        &self,
+        run: &Run,
+        kind: &'static str,
+    ) -> Result<Option<findings::Observation>> {
         let row = self.0.query_row(
-            "SELECT call_id,group_id,detail FROM observations WHERE trace_id=? AND n=-1 AND kind='shared_identifier'",
-            [&run.id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
+            "SELECT call_id,group_id,detail FROM observations WHERE trace_id=? AND n<0 AND kind=?",
+            params![run.id,kind], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
         ).optional()?;
         let Some((call_id, group, raw)) = row else {
             return Ok(None);
@@ -565,16 +1049,117 @@ impl Store {
                 .iter()
                 .find(|c| c.id == call_id)
                 .and_then(|c| c.started_at.clone()),
-            kind: "shared_identifier",
+            kind,
             group,
             call_id,
-            action: recommendations::action("shared_identifier", &detail),
+            action: recommendations::action(kind, &detail),
             detail,
         }))
     }
 
     pub fn trace(&self, id: &str) -> Result<Option<Run>> {
         load_run(&self.0, id)
+    }
+
+    pub(super) fn activity(&self, filters: &BTreeMap<String, String>) -> Result<Value> {
+        let checks = filters
+            .get("check")
+            .map(|value| serde_json::from_str::<Vec<String>>(value))
+            .transpose()?;
+        if checks.as_ref().is_some_and(|ids| {
+            ids.len() > 32 || ids.iter().any(|id| id.is_empty() || id.len() > 256)
+        }) {
+            return Err("activity checks accept at most 32 trace IDs of up to 256 bytes".into());
+        }
+        let snapshot = self.0.unchecked_transaction()?;
+        let (epoch, retained_since): (String, i64) = snapshot.query_row(
+            "SELECT epoch,cutoff FROM activity_stream JOIN activity_retention USING(id) WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let after = if filters.get("epoch") == Some(&epoch) {
+            filters
+                .get("after")
+                .map(|value| value.parse::<u64>())
+                .transpose()?
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut query = snapshot.prepare_cached(
+            "SELECT a.revision,t.id,t.workflow,t.seen FROM trace_activity a
+             JOIN traces t ON t.id=a.trace_id
+             WHERE a.revision>?1 AND t.run IS NOT NULL AND t.workflow>''
+             ORDER BY a.revision LIMIT 32",
+        )?;
+        let rows = query
+            .query_map([after], |row| {
+                Ok(
+                    json!({"revision":row.get::<_,i64>(0)?,"trace":row.get::<_,String>(1)?,
+                "workflow":row.get::<_,String>(2)?,"seen":row.get::<_,i64>(3)?}),
+                )
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut feed = json!({"epoch":epoch,"rows":rows,"retained_since":retained_since});
+        if let Some(ids) = checks {
+            let mut query = snapshot.prepare_cached(
+                "SELECT t.id,t.seen FROM json_each(?1) AS requested
+                 CROSS JOIN traces t ON t.id=requested.value
+                 WHERE t.run IS NOT NULL AND t.workflow>''",
+            )?;
+            let retained = query
+                .query_map([serde_json::to_string(&ids)?], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            feed["checked"] = json!(retained);
+        }
+        Ok(feed)
+    }
+
+    pub(super) fn trace_snapshot(
+        &self,
+        id: &str,
+        include_boundary: bool,
+        include_requests: bool,
+    ) -> Result<Option<TraceSnapshot>> {
+        let row: Option<(String, Option<i64>, Option<String>)> = self
+            .0
+            .query_row(
+                "SELECT t.run,a.revision,CASE WHEN ?2 OR EXISTS (
+                     SELECT 1 FROM observations o WHERE o.trace_id=t.id AND o.kind='tool_error'
+                     AND json_type(o.detail,'$.following.exception')='object'
+                 ) THEN t.raw END
+             FROM traces t LEFT JOIN trace_activity a ON a.trace_id=t.id
+             WHERE t.id=?1 AND t.run IS NOT NULL",
+                params![id, include_boundary || include_requests],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(body, revision, raw)| {
+            let run = serde_json::from_str(&body)?;
+            let recorded = raw
+                .as_deref()
+                .map(serde_json::from_str::<otlp::StoredTrace>)
+                .transpose()?;
+            let workflow_boundary = recorded
+                .as_ref()
+                .filter(|_| include_boundary || include_requests)
+                .and_then(|trace| trace.workflow_boundary(&run));
+            let request_receipts = recorded.as_ref().and_then(|trace| {
+                (include_requests && workflow_boundary.is_some())
+                    .then(|| captured_requests(&run, trace))
+                    .flatten()
+            });
+            Ok(TraceSnapshot {
+                run,
+                revision,
+                workflow_boundary,
+                request_receipts,
+                recorded,
+            })
+        })
+        .transpose()
     }
 
     pub fn replays(&self, id: &str) -> Result<Vec<replay::Replay>> {
@@ -619,7 +1204,8 @@ impl Store {
         submitted: super::position_plan::Submission,
     ) -> std::result::Result<bool, Rejected> {
         let filters = submitted.filters().map_err(|e| (400, e.to_string()))?;
-        let tx = self.0.unchecked_transaction().map_err(storage)?;
+        let tx =
+            Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate).map_err(storage)?;
         let plan = self
             .resolve_position_plan(&filters)
             .map_err(|e| (400, e.to_string()))?;
@@ -798,7 +1384,7 @@ impl Store {
 
     pub fn coverage(&self, filters: &BTreeMap<String, String>) -> Result<Value> {
         let mut sql = "SELECT count(*),coalesce(sum(calls),0),coalesce(sum(with_inputs),0),
-            coalesce(sum(with_request),0),coalesce(sum(with_rules),0) FROM traces t WHERE t.run IS NOT NULL".to_owned();
+            coalesce(sum(with_request),0),coalesce(sum(with_rules),0),coalesce(sum(paired_outputs),0) FROM traces t WHERE t.run IS NOT NULL".to_owned();
         let mut args = Vec::new();
         append_scope(&mut sql, &mut args, filters)?;
         append_window(&mut sql, &mut args, "t.start", filters)?;
@@ -806,7 +1392,7 @@ impl Store {
             Ok(
                 json!({"traces": row.get::<_,i64>(0)?, "inference_spans": row.get::<_,i64>(1)?,
                 "with_inputs": row.get::<_,i64>(2)?, "with_request": row.get::<_,i64>(3)?,
-                "with_rules": row.get::<_,i64>(4)?}),
+                "with_rules": row.get::<_,i64>(4)?, "with_request_and_output":row.get::<_,i64>(5)?}),
             )
         })?)
     }
@@ -883,6 +1469,10 @@ impl Store {
             || (view == "thread-calls" && filters.contains_key("focus_call")))
         .then(|| self.0.unchecked_transaction())
         .transpose()?;
+        let activity_order = view == "traces"
+            && filters
+                .get("order")
+                .is_some_and(|order| order == "activity");
         let mut sql = if view == "threads" {
             // A thread key exists only for a normalized run. The unscoped list can
             // group keys and timestamps in the index without reading the trace body.
@@ -894,8 +1484,11 @@ impl Store {
                 selected.push_str(" AND t.run IS NOT NULL");
             }
             selected
+        } else if activity_order {
+            "WITH selected AS (SELECT t.id,t.seen,t.start,t.org,t.user,t.thread,t.thread_key,t.workflow,t.source,t.calls,t.with_inputs,t.metadata,a.revision
+             FROM traces t LEFT JOIN trace_activity a ON a.trace_id=t.id WHERE t.run IS NOT NULL".to_owned()
         } else {
-            "WITH selected AS (SELECT t.id,t.start,t.org,t.user,t.thread,t.thread_key,t.workflow,t.source,t.calls,t.with_inputs,t.metadata FROM traces t WHERE t.run IS NOT NULL".to_owned()
+            "WITH selected AS (SELECT t.id,t.seen,t.start,t.org,t.user,t.thread,t.thread_key,t.workflow,t.source,t.calls,t.with_inputs,t.metadata FROM traces t WHERE t.run IS NOT NULL".to_owned()
         };
         let mut args = Vec::new();
         append_scope(&mut sql, &mut args, filters)?;
@@ -955,19 +1548,38 @@ impl Store {
                 | "order-tests"
                 | "replay-variations"
         ) {
-            sql.push_str(", events AS (SELECT o.*,t.thread_key,t.thread,t.org,t.user,t.source,t.workflow,json_extract(o.detail,'$.factor') AS factor,
+            let requested_group = filters.get("group").filter(|id| !id.is_empty());
+            sql.push_str(
+                ", events AS (SELECT o.trace_id,o.n,o.call_id,o.kind,o.observed,o.detail,",
+            );
+            if let Some(group) = requested_group {
+                // Legacy links retain the original set of observations, even if their new groups differ.
+                sql.push_str("? AS group_id");
+                args.push(group.clone());
+            } else {
+                sql.push_str("o.group_id");
+            }
+            sql.push_str(",t.thread_key,t.thread,t.org,t.user,t.source,t.workflow,json_extract(o.detail,'$.factor') AS factor,
                 CASE WHEN o.kind IN ('candidate','token') OR (o.kind='prefill' AND json_extract(o.detail,'$.shifted')=1) OR
                     (o.kind IN ('replay','shadow') AND json_extract(o.detail,'$.effect_pp') != 0) THEN 1 ELSE 0 END AS changed,
                 CASE WHEN json_array_length(o.detail,'$.changed_edits')>0
                      THEN 1 ELSE 0 END AS proposal_changed
                 FROM observations o JOIN selected t ON t.id=o.trace_id WHERE 1");
+            // Repeated conversation turns alone are evidence to inspect on request.
+            let inspecting_evidence = ["kind", "group", "factor", "trace", "call"]
+                .iter()
+                .any(|key| filters.get(*key).is_some_and(|value| !value.is_empty()));
+            if !inspecting_evidence {
+                sql.push_str(" AND (o.kind!='duplicate' OR coalesce(json_extract(o.detail,'$.dialogue_only'),0)=0)");
+                sql.push_str(" AND (o.kind!='tool_error' OR (coalesce(json_extract(o.detail,'$.covered_by_missing_argument'),0)=0
+                    AND coalesce(json_extract(o.detail,'$.covered_by_argument_bound'),0)=0 AND json_type(o.detail,'$.recovery') IS NULL))");
+            }
             for (key, field) in [
                 ("kind", "o.kind"),
                 (
                     "routing_input",
                     "json_extract(o.detail,'$.baseline_request_sha256')",
                 ),
-                ("group", "o.group_id"),
                 ("joint_pattern", "json_extract(o.detail,'$.joint_pattern')"),
                 ("report", "json_extract(o.detail,'$.report_id')"),
                 ("trace", "o.trace_id"),
@@ -991,6 +1603,10 @@ impl Store {
                     sql.push_str(&format!(" AND {field}=?"));
                     args.push(value.clone());
                 }
+            }
+            if let Some(group) = requested_group {
+                sql.push_str(" AND (o.group_id=? OR json_extract(o.detail,'$.previous_group')=?)");
+                args.extend([group.clone(), group.clone()]);
             }
             if view == "replay-variations"
                 || (view == "occurrences" && filters.contains_key("joint_pattern"))
@@ -1432,7 +2048,11 @@ impl Store {
                 append_window(&mut sql, &mut args, "c.started", filters)?;
                 sql.push_str(")) FROM events");
                 let row: String = self.0.query_row(&sql, params_from_iter(args), |row| row.get(0))?;
-                return Ok(serde_json::from_str(&row)?);
+                let mut summary: Value = serde_json::from_str(&row)?;
+                if filters.get("workflow").is_some_and(|s| !s.is_empty()) {
+                    summary["search_results"] = super::search_results::summary(&self.0,filters,false)?;
+                }
+                return Ok(summary);
             }
             "impact" => {
                 sql.push_str(" SELECT json_object('opening_gap',json((");
@@ -1496,7 +2116,7 @@ impl Store {
                     coalesce(json_extract(witnesses,'$.tool'),json_extract(witnesses,'$.proposal')) AS votes
                     FROM routing_inputs WHERE witnesses IS NOT NULL) r GROUP BY factor
             ), grouped AS (
-                SELECT factor,org,factor IN (SELECT factor FROM variations) AS varies,json_extract(min(detail),'$.sources') AS sources,
+                SELECT factor,org,min(kind) FILTER (WHERE kind IN ('tool_choice','missing_tool_argument','tool_argument_bound')) AS contract_kind,factor IN (SELECT factor FROM variations) AS varies,json_extract(min(detail),'$.sources') AS sources,
                     count(DISTINCT thread_key) AS conversations,count(DISTINCT trace_id) AS requests,
                     count(DISTINCT CASE WHEN changed=1 OR proposal_changed=1 THEN trace_id END) AS changed_requests,
                     count(DISTINCT thread_key) FILTER (WHERE json_extract(detail,'$.sandbox_dispatch.protected')=1) AS sandbox_conversations,
@@ -1510,7 +2130,7 @@ impl Store {
                         WHEN json_extract(detail,'$.sandbox_dispatch.protected')=1 THEN 2.25
                         WHEN kind='source_mask' AND proposal_changed THEN 2.5 WHEN kind='token' THEN 3
                         WHEN kind='prefill' AND json_extract(detail,'$.routing_test') IS NOT NULL THEN -5
-                        WHEN kind='missing_tool_argument' THEN 4.125 WHEN kind='capability_claim' THEN 6.75 WHEN kind='shared_identifier' THEN 6.5 WHEN kind='reference_link' THEN 4.375 WHEN kind='example_citation' THEN 4.25 WHEN kind='baseline_check' THEN 4.75 WHEN kind='source_gap' THEN 4.5 WHEN kind='prefill' THEN 6 WHEN kind='conflict' THEN 4 WHEN kind='candidate' THEN 5 WHEN kind='duplicate' AND json_extract(detail,'$.dialogue_only')=1 THEN 8 WHEN kind='duplicate' THEN 7 WHEN kind='source_mask' THEN 8.5 ELSE 9 END) END AS signal
+                        WHEN kind='answer_field' THEN 4.5625 WHEN kind='newer_record' THEN 4.46875 WHEN kind='retrieval_slot' THEN 6.125 WHEN kind='sqlite_column' THEN 4.1875 WHEN kind='argument_mapping' THEN 4.625 WHEN kind='argument_example' THEN 6.875 WHEN kind='tool_error' THEN 6.25 WHEN kind IN ('tool_choice','missing_tool_argument','tool_argument_bound') THEN 4.125 WHEN kind='capability_claim' THEN 6.75 WHEN kind='shared_passage' THEN 6.375 WHEN kind='shared_identifier' THEN 6.5 WHEN kind='repeated_tool_error' THEN 4.171875 WHEN kind='citation_passage' THEN 4.390625 WHEN kind='reference_link' THEN 4.375 WHEN kind='example_citation' THEN 4.25 WHEN kind='baseline_check' THEN 4.75 WHEN kind='source_gap' THEN 4.5 WHEN kind='prefill' THEN 6 WHEN kind='conflict' THEN 4 WHEN kind='candidate' THEN 5 WHEN kind='duplicate' AND json_extract(detail,'$.dialogue_only')=1 THEN 8 WHEN kind='duplicate' THEN 7 WHEN kind='source_mask' THEN 8.5 ELSE 9 END) END AS signal
                 FROM events GROUP BY factor)
                 SELECT json_object('id',g.factor,'sources',json(sources),'org',org,'conversations',conversations,
                     'requests',requests,'changed',changed_requests,'recommendations',recommendations,'routing_inputs',routing_inputs,
@@ -1521,7 +2141,7 @@ impl Store {
                         'pair',t.pair,'group',t.group_id,'baseline_trials',t.baseline_trials,'edit_trials',t.edit_trials,
                         'result',json(t.summary)) END,
                     'signal',CASE signal WHEN -6 THEN 'routing_repeats' WHEN -5 THEN 'routing' WHEN -4 THEN 'order' WHEN -3 THEN 'replacement' WHEN -2 THEN 'joint_proposal' WHEN -1 THEN 'joint' WHEN 0 THEN 'flip' WHEN 1 THEN CASE WHEN varies THEN 'variation' ELSE 'replay' END WHEN 2 THEN 'shadow' WHEN 3 THEN 'token'
-                        WHEN 4.125 THEN 'missing_tool_argument' WHEN 6.75 THEN 'capability_claim' WHEN 6.5 THEN 'shared_identifier' WHEN 4.375 THEN 'reference_link' WHEN 4.25 THEN 'example_citation' WHEN 4.75 THEN 'baseline_check' WHEN 4.5 THEN 'source_gap' WHEN 4 THEN 'conflict' WHEN 5 THEN 'score' WHEN 6 THEN 'prefill' WHEN 7 THEN 'duplicate' WHEN 8 THEN 'dialogue'
+                        WHEN 4.5625 THEN 'answer_field' WHEN 4.46875 THEN 'newer_record' WHEN 6.125 THEN 'retrieval_slot' WHEN 4.1875 THEN 'sqlite_column' WHEN 4.625 THEN 'argument_mapping' WHEN 6.875 THEN 'argument_example' WHEN 6.25 THEN 'tool_error' WHEN 4.125 THEN g.contract_kind WHEN 6.75 THEN 'capability_claim' WHEN 6.375 THEN 'shared_passage' WHEN 6.5 THEN 'shared_identifier' WHEN 4.171875 THEN 'repeated_tool_error' WHEN 4.390625 THEN 'citation_passage' WHEN 4.375 THEN 'reference_link' WHEN 4.25 THEN 'example_citation' WHEN 4.75 THEN 'baseline_check' WHEN 4.5 THEN 'source_gap' WHEN 4 THEN 'conflict' WHEN 5 THEN 'score' WHEN 6 THEN 'prefill' WHEN 7 THEN 'duplicate' WHEN 8 THEN 'dialogue'
                         WHEN 1.5 THEN 'sandbox_regression' WHEN 2.25 THEN 'sandbox_dispatch' WHEN 2.5 THEN 'source_mask' WHEN 8.5 THEN 'source_mask' ELSE 'equal' END)
                 FROM grouped g LEFT JOIN disputed d ON d.factor=g.factor LEFT JOIN tested_factors t ON t.factor=g.factor AND t.priority=1
                 ORDER BY signal,CASE WHEN signal=1 THEN coalesce(t.isolated,0) END DESC,CASE WHEN signal=1 THEN varies END DESC,conversations DESC,requests DESC,latest DESC,g.factor LIMIT ? OFFSET ?"),
@@ -1574,6 +2194,9 @@ impl Store {
                 }
                 sql.push_str("group_id,kind,count(*) AS hits,count(DISTINCT trace_id) AS traces,
                            count(DISTINCT thread_key) AS threads,max(observed) AS latest,
+                           count(*) FILTER (WHERE kind='prompt_truncation' AND json_type(detail,'$.finish_evidence')='array') AS paired_limits,
+                           count(*) FILTER (WHERE kind='tool_error' AND json_extract(detail,'$.following.response')='text_reply') AS tool_text,
+                           count(*) FILTER (WHERE kind='tool_error' AND json_extract(detail,'$.following.response')='tool_proposal') AS tool_proposals,
                            CASE
                              WHEN kind='prefill' AND max(json_extract(detail,'$.routing_test') IS NOT NULL) THEN -4
                              WHEN kind='replacement' THEN -4
@@ -1584,9 +2207,17 @@ impl Store {
                              WHEN max(json_extract(detail,'$.sandbox_dispatch.outcome')='matched_without_check') THEN -2
                              WHEN max(json_extract(detail,'$.sandbox_dispatch.protected'))=1 THEN -2
                              WHEN kind IN ('candidate','prefill') THEN -1
-                             WHEN kind IN ('conflict','source_gap','baseline_check','tool_reference','example_citation','missing_tool_argument','reference_link','shared_identifier') AND count(DISTINCT trace_id)>1 THEN 0
+                             WHEN kind IN ('conflict','source_gap','baseline_check','tool_reference','example_citation','tool_choice','empty_completion','inference_error','missing_tool_argument','tool_argument_bound','reference_link','repeated_tool_error','citation_passage','shared_identifier','shared_passage') AND count(DISTINCT trace_id)>1 THEN 0
+                             WHEN kind IN ('prompt_truncation','output_limit','workflow_error','tool_dispatch_limit') AND count(DISTINCT trace_id)>1 THEN 0
                              WHEN kind='replay' AND max(abs(json_extract(detail,'$.effect_pp')))>0 THEN 1
-                             WHEN kind IN ('conflict','source_gap','baseline_check','tool_reference','example_citation','missing_tool_argument','reference_link','shared_identifier') THEN 2
+                             WHEN kind IN ('prompt_truncation','output_limit','workflow_error','tool_dispatch_limit') THEN 2
+                             WHEN kind IN ('conflict','source_gap','baseline_check','tool_reference','example_citation','tool_choice','empty_completion','inference_error','missing_tool_argument','tool_argument_bound','reference_link','repeated_tool_error','citation_passage','shared_identifier','shared_passage') THEN 2
+                             WHEN kind='tool_error' AND max(json_type(detail,'$.result_change')='object') THEN 2
+                             WHEN kind='tool_error' AND max(json_type(detail,'$.tool')='null') THEN 6
+                             WHEN kind='tool_error' AND max(json_type(detail,'$.following')='object') AND count(DISTINCT thread_key)>1 THEN 2
+                             WHEN kind IN ('answer_check','scoped_observation') AND count(DISTINCT trace_id)>1 THEN 0
+                             WHEN kind IN ('answer_check','scoped_observation','answer_field') THEN 3
+                             WHEN kind IN ('retrieval_slot','newer_record') THEN 3
                              WHEN kind='capability_claim' AND count(DISTINCT thread_key)>1 THEN 3
                              WHEN kind='duplicate' AND min(coalesce(json_extract(detail,'$.dialogue_only'),0))=1 THEN 5
                              WHEN kind='duplicate' THEN 3
@@ -1602,6 +2233,15 @@ impl Store {
                 super::prefill::append_routing(&mut sql, true);
                 sql.push_str("                 SELECT json_object('id',g.group_id,'kind',g.kind,'occurrences',g.hits,'traces',g.traces,
                      'threads',g.threads,'latest',g.latest,'priority',g.priority,
+                     'paired_limits',CASE WHEN g.kind='prompt_truncation' THEN g.paired_limits END,
+                     'tool_followups',CASE WHEN g.kind='tool_error' THEN json_object(
+                       'text_replies',g.tool_text,'tool_proposals',g.tool_proposals,
+                       'unverified',g.hits-g.tool_text-g.tool_proposals) END,
+                     'quote_checks',CASE WHEN json_type(e.detail,'$.tool_record_order')='object' THEN json((
+                       SELECT json_object('different',count(*) FILTER (WHERE checked=0),'matched',count(*) FILTER (WHERE checked=1),
+                         'unreviewed',count(*) FILTER (WHERE checked IS NULL)) FROM (
+                         SELECT max(json_extract(detail,'$.tool_record_order.reference.matches')) AS checked
+                         FROM events WHERE group_id=g.group_id GROUP BY trace_id,call_id,json_extract(detail,'$.measurement.location.decision_id')))) END,
                      'joint_patterns',CASE WHEN json_type(e.detail,'$.joint_pattern') IS NOT NULL THEN json((
                          SELECT json_group_array(json_object('pattern',pattern,'conversations',threads,'observations',reports,'inputs',inputs,'missing_inputs',missing_inputs)) FROM (
                              SELECT json_extract(detail,'$.joint_pattern') AS pattern,count(DISTINCT thread_key) AS threads,
@@ -1633,6 +2273,16 @@ impl Store {
                            FROM (SELECT trace_id,call_id,json_extract(detail,'$.measurement.location.decision_id') AS decision,
                                json_extract(detail,'$.mask.outcome') AS outcome FROM events WHERE group_id=g.group_id)
                            GROUP BY trace_id,call_id,decision) GROUP BY outcome))) END,
+                     'catalog_edit_calls',CASE WHEN json_type(e.detail,'$.catalog_edit')='object' THEN json((
+                         SELECT json_object('tested',count(*),'complete',count(*) FILTER (WHERE complete),
+                           'only_after',count(*) FILTER (WHERE complete AND NOT original AND edited))
+                         FROM (SELECT trace_id,call_id,
+                           min(json_extract(detail,'$.measurement.baseline.completed')=json_extract(detail,'$.measurement.baseline.attempted')
+                               AND json_extract(detail,'$.measurement.variant.completed')=json_extract(detail,'$.measurement.variant.attempted')) AS complete,
+                           max(EXISTS(SELECT 1 FROM json_each(detail,'$.catalog_edit.original_tools'))) AS original,
+                           max(EXISTS(SELECT 1 FROM json_each(detail,'$.catalog_edit.edited_tools'))) AS edited
+                           FROM events WHERE group_id=g.group_id AND json_type(detail,'$.catalog_edit')='object'
+                           GROUP BY trace_id,call_id))) END,
                      'evidence',json_object('producer',e.source,'organization',e.org,'workflow',e.workflow,'thread_key',e.thread_key,'thread',e.thread,'trace_id',e.trace_id,'call_id',e.call_id,'observed',e.observed,'detail',json(e.detail)),
                      'trend',json((SELECT json_group_array(json_object('day',day,'count',hits)) FROM
                        (SELECT date(observed,'unixepoch') AS day,count(*) AS hits FROM events e
@@ -1648,6 +2298,11 @@ impl Store {
                        WHEN chosen.kind='candidate' AND json_extract(chosen.detail,'$.baseline')*json_extract(chosen.detail,'$.edited')<0 THEN 0
                        WHEN json_extract(chosen.detail,'$.sandbox_dispatch.outcome')='matched_without_check' THEN -1
                        WHEN json_extract(chosen.detail,'$.sandbox_dispatch.protected')=1 THEN 0
+                       WHEN chosen.kind='tool_choice' AND json_type(chosen.detail,'$.prior_tool_receipt')='object' THEN 0
+                       WHEN chosen.kind IN ('missing_tool_argument','tool_argument_bound') AND json_type(chosen.detail,'$.linked_failure')='object' THEN 0
+                       WHEN chosen.kind='tool_error' AND json_type(chosen.detail,'$.following')='object' THEN 0
+                       WHEN chosen.kind='inference_error' AND json_type(chosen.detail,'$.workflow_status')='object' THEN 0
+                       WHEN chosen.kind='prompt_truncation' AND json_type(chosen.detail,'$.finish_evidence')='array' THEN 0
                        WHEN chosen.kind IN ('shadow','replay','source_mask') AND (chosen.changed OR chosen.proposal_changed) THEN 0 ELSE 1 END,
                        d.completed DESC,d.inputs DESC,chosen.observed DESC,chosen.trace_id,chosen.call_id,chosen.n LIMIT 1)
                  ORDER BY ");
@@ -1698,10 +2353,16 @@ impl Store {
                 sql.push_str(super::conversation::PAGE);
             }
             "traces" => {
-                sql.push_str(" SELECT json_object('id',id,'start',start,'org',org,'user',user,'thread',thread,
+                sql.push_str(" SELECT json_object('id',id,'start',start,'updated',seen,'org',org,'user',user,'thread',thread,
                       'thread_key',thread_key,'workflow',workflow,'source',source,'calls',calls,'with_inputs',with_inputs,
-                      'metadata',json(metadata)) FROM selected");
-                sql.push_str(if filters.contains_key("thread") {
+                      'metadata',json(metadata)");
+                if activity_order {
+                    sql.push_str(",'revision',revision");
+                }
+                sql.push_str(") FROM selected");
+                sql.push_str(if activity_order {
+                    " ORDER BY revision DESC,seen DESC,start DESC,id LIMIT ? OFFSET ?"
+                } else if filters.contains_key("thread") {
                     " ORDER BY start IS NULL,start,id LIMIT ? OFFSET ?"
                 } else {
                     " ORDER BY start DESC,id LIMIT ? OFFSET ?"
@@ -1874,6 +2535,51 @@ pub(super) fn at(value: Option<&str>) -> Option<i64> {
         .map(OffsetDateTime::unix_timestamp)
 }
 
+pub(super) fn is_inference(call: &a2context::Call, raw: Option<&otlp::StoredTrace>) -> bool {
+    if let Some(raw) = raw {
+        return call
+            .span_id
+            .as_deref()
+            .is_some_and(|id| raw.inference_span(id));
+    }
+    call.retrieval.is_none()
+        && call.tool_results.is_empty()
+        && !call.decisions.iter().any(|d| d.kind == "tool_execution")
+}
+
+fn captured_requests(run: &Run, raw: &otlp::StoredTrace) -> Option<Value> {
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    for call in run
+        .calls
+        .iter()
+        .filter(|call| is_inference(call, Some(raw)))
+    {
+        let request = call.recorded_request.as_ref()?;
+        bytes += request.body.len();
+        if rows.len() == 16
+            || bytes > 512 * 1024
+            || request.evidence.field != "a2context.request.body"
+            || request.evidence.span_id != call.span_id
+        {
+            return None;
+        }
+        rows.push(json!({"call": call.id, "request": request}));
+    }
+    (!rows.is_empty()).then(|| json!(rows))
+}
+
+fn has_paired_output(call: &a2context::Call) -> bool {
+    call.recorded_request.is_some()
+        && call.decisions.iter().any(|d| {
+            matches!(d.kind.as_str(), "tool_call" | "model_output")
+                && !d.outcome.is_null()
+                && d.outcome
+                    .as_str()
+                    .is_none_or(|s| !s.is_empty() && s != "__REDACTED__")
+        })
+}
+
 fn save_trace(
     tx: &Transaction<'_>,
     id: &str,
@@ -1897,23 +2603,11 @@ fn save_trace(
             })
         })
         .transpose()?;
-    let inference = run.into_iter().flat_map(|run| &run.calls).filter(|call| {
-        raw.as_ref().map_or_else(
-            || {
-                call.retrieval.is_none()
-                    && call.tool_results.is_empty()
-                    && !call
-                        .decisions
-                        .iter()
-                        .any(|decision| decision.kind == "tool_execution")
-            },
-            |(record, _)| {
-                call.span_id
-                    .as_deref()
-                    .is_some_and(|id| record.inference_span(id))
-            },
-        )
-    });
+    let inference = run
+        .into_iter()
+        .flat_map(|run| &run.calls)
+        .filter(|call| is_inference(call, raw.as_ref().map(|(stored, _)| *stored)));
+    let paired_outputs = inference.clone().filter(|c| has_paired_output(c)).count();
     let calls = inference.clone().count();
     let with_inputs = inference
         .clone()
@@ -1935,19 +2629,25 @@ fn save_trace(
     let with_request = inference
         .filter(|call| call.recorded_request.is_some())
         .count();
-    tx.execute("INSERT INTO traces VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+    tx.execute("INSERT INTO traces VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
         ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,start=excluded.start,org=excluded.org,user=excluded.user,
         thread=excluded.thread,thread_key=excluded.thread_key,workflow=excluded.workflow,source=excluded.source,
         metadata=excluded.metadata,raw=excluded.raw,run=excluded.run,calls=excluded.calls,with_inputs=excluded.with_inputs,
-        with_request=excluded.with_request,with_rules=excluded.with_rules",
+        with_request=excluded.with_request,with_rules=excluded.with_rules,paired_outputs=excluded.paired_outputs",
         params![id, seen, start, run.and_then(|run| run.organization_id.as_deref()), run.and_then(|run| run.user_id.as_deref()),
                 run.and_then(|run| run.conversation_id.as_deref()), key, metadata.get("service.name"), run.map(|run| &run.source),
-                serde_json::to_string(metadata)?, raw.map(|(_, stored)| stored), run.map(serde_json::to_string).transpose()?, calls, with_inputs, with_request, with_rules])?;
+                serde_json::to_string(metadata)?, raw.as_ref().map(|(_, stored)| stored), run.map(serde_json::to_string).transpose()?, calls, with_inputs, with_request, with_rules, paired_outputs])?;
     if let Some(run) = run {
+        tx.execute(
+            "INSERT OR REPLACE INTO trace_activity(trace_id) VALUES (?1)",
+            [id],
+        )?;
         super::tool_reference_score::index(tx, run, calls)?;
+        super::tool_delivery::index(tx, run, raw.as_ref().map(|(stored, _)| *stored))?;
         super::capability::index(tx, run)?;
     } else {
         tx.execute("DELETE FROM tool_reference_scores WHERE trace_id=?1", [id])?;
+        tx.execute("DELETE FROM tool_delivery_coverage WHERE trace_id=?1", [id])?;
         tx.execute("DELETE FROM discovery_uses WHERE trace_id=?1", [id])?;
     }
     super::capture::replace(tx, id, run)?;
@@ -1959,15 +2659,13 @@ fn save_trace(
         )?;
     }
     if let Some(run) = run {
-        refresh_findings(tx, run)?;
+        refresh_findings_with_capture(tx, run, raw.as_ref().map(|(capture, _)| *capture))?;
     }
-    super::shared_identifiers::update(
-        tx,
-        id,
-        run,
-        &serde_json::to_string(metadata)?,
-        metadata.get("service.name").map(String::as_str),
-    )
+    let scope = serde_json::to_string(metadata)?;
+    let workflow = metadata.get("service.name").map(String::as_str);
+    super::retrieval_slots::update(tx, id, run, &scope, workflow)?;
+    super::newer_record::update(tx, id, run, &scope, workflow)?;
+    super::shared_identifiers::update(tx, id, run, &scope, workflow)
 }
 
 fn save_report<T: Report + Serialize>(tx: &Transaction<'_>, report: &T) -> Result<()> {
@@ -2003,49 +2701,160 @@ fn load_reports<T: Report>(db: &Connection, id: &str) -> Result<Vec<T>> {
 }
 
 pub(super) fn refresh_findings(tx: &Transaction<'_>, run: &Run) -> Result<()> {
+    let recorded = if run.source == "otlp" {
+        let raw: Option<String> =
+            tx.query_row("SELECT raw FROM traces WHERE id=?1", [&run.id], |row| {
+                row.get(0)
+            })?;
+        raw.as_deref().map(serde_json::from_str).transpose()?
+    } else {
+        None
+    };
+    refresh_findings_with_capture(tx, run, recorded.as_ref())
+}
+
+fn refresh_findings_with_capture(
+    tx: &Transaction<'_>,
+    run: &Run,
+    recorded: Option<&otlp::StoredTrace>,
+) -> Result<()> {
     tx.execute(
         "DELETE FROM observations WHERE trace_id=?1 AND n>=0",
         [&run.id],
     )?;
     let reports = load_reports(tx, &run.id)?;
     let activations = load_reports(tx, &run.id)?;
-    let observations = findings::derive(run, &reports, &activations)?;
-    let workflow: Option<String> = if observations.iter().any(|o| {
+    let mut observations = findings::derive(run, &reports, &activations, recorded)?;
+    render_review::observations(tx, run, &mut observations)?;
+    let scope: (Option<String>, Option<String>) = if observations.iter().any(|o| {
         matches!(
             o.kind,
             "source_gap"
+                | "render_omission"
                 | "baseline_check"
                 | "tool_reference"
+                | "tool_error"
+                | "tool_dispatch_limit"
                 | "capability_claim"
                 | "example_citation"
                 | "reference_link"
+                | "repeated_tool_error"
+                | "citation_passage"
+                | "sqlite_column"
+                | "argument_mapping"
+                | "answer_field"
+                | "answer_check"
+                | "scoped_observation"
+                | "missing_quantity"
+                | "argument_example"
+                | "tool_choice"
+                | "empty_completion"
+                | "inference_error"
+                | "workflow_error"
+                | "output_limit"
+                | "prompt_truncation"
                 | "missing_tool_argument"
-        ) || (run.organization_id.is_some() && o.detail["sandbox_dispatch"].is_object())
+                | "tool_argument_bound"
+        ) || o.detail["follow_through"].is_object()
+            || o.detail["tool_record_order"]["comparison_setup"].is_string()
+            || o.detail["retrieval_expansion"]["comparison_setup"].is_string()
+            || (run.organization_id.is_some() && o.detail["sandbox_dispatch"].is_object())
     }) {
-        tx.query_row("SELECT workflow FROM traces WHERE id=?", [&run.id], |row| {
-            row.get(0)
-        })?
+        tx.query_row(
+            "SELECT workflow,metadata FROM traces WHERE id=?",
+            [&run.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
     } else {
-        None
+        (None, None)
     };
+    let (workflow, metadata) = scope;
     let mut insert = tx.prepare("INSERT INTO observations VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
     for (index, mut observation) in observations.into_iter().enumerate() {
         if matches!(
             observation.kind,
             "source_gap"
+                | "render_omission"
                 | "baseline_check"
                 | "tool_reference"
+                | "tool_error"
+                | "tool_dispatch_limit"
                 | "capability_claim"
                 | "example_citation"
                 | "reference_link"
+                | "repeated_tool_error"
+                | "citation_passage"
+                | "sqlite_column"
+                | "argument_mapping"
+                | "answer_field"
+                | "answer_check"
+                | "scoped_observation"
+                | "missing_quantity"
+                | "argument_example"
+                | "tool_choice"
+                | "empty_completion"
+                | "inference_error"
+                | "workflow_error"
+                | "output_limit"
+                | "prompt_truncation"
                 | "missing_tool_argument"
-        ) {
-            observation.group = findings::digest(
-                json!([observation.group, workflow.as_deref().unwrap_or(&run.id)]).to_string(),
-            );
+                | "tool_argument_bound"
+        ) || observation.detail["follow_through"].is_object()
+        {
+            let scope = workflow.as_deref().unwrap_or(&run.id);
+            if let Some(previous) = observation.detail["previous_group"].as_str() {
+                observation.detail["previous_group"] =
+                    findings::digest(json!([previous, scope]).to_string()).into();
+            }
+            observation.group = findings::digest(json!([observation.group, scope]).to_string());
             observation.detail["factor"] = observation.group.clone().into();
         } else {
             observation.detail["factor"] = findings::factor_id(run, &observation).into();
+        }
+        let order = &observation.detail["tool_record_order"];
+        let expansion = &observation.detail["retrieval_expansion"];
+        let setup = order["comparison_setup"]
+            .as_str()
+            .map(|key| ("tool-order-recurrence-v1", key, order))
+            .or_else(|| {
+                expansion["comparison_setup"]
+                    .as_str()
+                    .map(|key| ("retrieval-expansion-recurrence-v1", key, expansion))
+            });
+        if let (Some((method, key, evidence)), Some(workflow)) = (setup, workflow.as_deref()) {
+            let d = &observation.detail;
+            let group = findings::digest(
+                json!([
+                    method,
+                    run.source,
+                    run.organization_id,
+                    workflow,
+                    metadata,
+                    evidence["tool"],
+                    key,
+                    d["model"],
+                    d["runner"],
+                    d["match_rule"],
+                    d["sampling_design"],
+                    evidence["trials"]
+                ])
+                .to_string(),
+            );
+            observation.detail["previous_group"] =
+                std::mem::replace(&mut observation.group, group).into();
+        }
+        if let Some(key) = observation.detail["tool_record_order"]["answer_witness"].as_str() {
+            let reference: Option<String> = tx
+                .query_row(
+                    "SELECT reference FROM quote_references WHERE trace=? AND call=? AND witness=?",
+                    params![run.id, observation.call_id, key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(reference) = reference {
+                observation.detail["tool_record_order"]["reference"] =
+                    serde_json::from_str(&reference)?;
+            }
         }
         if observation.detail["sandbox_dispatch"].is_object() {
             if let Some(history) = workflow.as_deref().and_then(|workflow| {
@@ -2086,6 +2895,107 @@ fn storage(error: impl std::fmt::Display) -> Rejected {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_order_tracks_late_spans_and_ignores_duplicate_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let metadata = BTreeSet::new();
+        let policy = otlp::CapturePolicy {
+            content: true,
+            metadata: &metadata,
+        };
+        let batch = |trace: &str, span: &str| {
+            json!({"resourceSpans":[{
+                "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"activity-test"}}]},
+                "scopeSpans":[{"spans":[{"traceId":trace,"spanId":span,
+                    "startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000000100000000",
+                    "attributes":[{"key":"gen_ai.operation.name","value":{"stringValue":"chat"}},
+                        {"key":"gen_ai.request.model","value":{"stringValue":"fixture"}}]}]}]
+            }]})
+        };
+        let old = "11111111111111111111111111111111";
+        let new = "22222222222222222222222222222222";
+        let first = batch(old, "1111111111111111");
+        let second = batch(new, "2222222222222222");
+        let late = batch(old, "3333333333333333");
+        let filters = BTreeMap::from([
+            ("workflow".into(), "activity-test".into()),
+            ("order".into(), "activity".into()),
+        ]);
+        store.ingest(&first, &policy, 1770000000).unwrap();
+        store.ingest(&second, &policy, 1770000000).unwrap();
+        let listed = store.list("traces", &filters).unwrap();
+        assert_eq!(listed["rows"][0]["id"], format!("otlp:{new}"));
+        store.ingest(&first, &policy, 1770000000).unwrap();
+        assert_eq!(store.list("traces", &filters).unwrap(), listed);
+        store.ingest(&late, &policy, 1770000000).unwrap();
+        let updated = store.list("traces", &filters).unwrap();
+        assert_eq!(updated["rows"][0]["id"], format!("otlp:{old}"));
+        assert_eq!(updated["rows"][0]["calls"], 2);
+        assert!(updated["rows"][0]["revision"].as_u64() > listed["rows"][0]["revision"].as_u64());
+        let burst = json!([
+            batch(new, "4444444444444444"),
+            batch(old, "5555555555555555")
+        ]);
+        store.ingest(&burst, &policy, 1770000000).unwrap();
+        let updated = store.list("traces", &filters).unwrap();
+        assert_eq!(updated["rows"][0]["id"], format!("otlp:{old}"));
+        assert_eq!(updated["rows"][0]["calls"], 3);
+        let first_page = store.activity(&BTreeMap::new()).unwrap();
+        let feed = first_page["rows"].as_array().unwrap();
+        assert_eq!(feed.len(), 2);
+        assert_eq!(feed[1]["trace"], format!("otlp:{old}"));
+        let epoch = first_page["epoch"].as_str().unwrap().to_string();
+        let next = BTreeMap::from([
+            ("epoch".into(), epoch.clone()),
+            ("after".into(), feed[0]["revision"].to_string()),
+        ]);
+        assert_eq!(store.activity(&next).unwrap()["rows"], json!([feed[1]]));
+        let snapshot = store
+            .trace_snapshot(&format!("otlp:{old}"), false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.revision, feed[1]["revision"].as_i64());
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.list("traces", &filters).unwrap(), updated);
+        assert_eq!(reopened.activity(&BTreeMap::new()).unwrap()["epoch"], epoch);
+        reopened
+            .0
+            .execute_batch("DROP TABLE trace_activity; PRAGMA user_version=82;")
+            .unwrap();
+        drop(reopened);
+        let mut upgraded = Store::open(&path).unwrap();
+        upgraded.upgrade_observations().unwrap();
+        let listing = upgraded.list("traces", &filters).unwrap();
+        let rows = listing["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["revision"].as_u64().is_some()));
+
+        let (expired, retained) = (format!("otlp:{new}"), format!("otlp:{old}"));
+        upgraded
+            .0
+            .execute("UPDATE traces SET seen=1770000001 WHERE id=?1", [&retained])
+            .unwrap();
+        let latest =
+            upgraded.activity(&BTreeMap::new()).unwrap()["rows"][1]["revision"].to_string();
+        assert_eq!(upgraded.purge(1770000001).unwrap(), 1);
+        drop(upgraded);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.purge(1770000000).unwrap(), 0);
+        let checked = BTreeMap::from([
+            ("epoch".into(), epoch.clone()),
+            ("after".into(), latest),
+            ("check".into(), json!([expired, retained]).to_string()),
+        ]);
+        let result = reopened.activity(&checked).unwrap();
+        assert_eq!(result["epoch"], epoch);
+        assert_eq!(result["rows"], json!([]));
+        assert_eq!(result["retained_since"], 1770000001);
+        assert_eq!(result["checked"], json!({retained: 1770000001}));
+    }
 
     #[test]
     fn opening_a_newer_database_preserves_its_contents_and_journal_mode() {

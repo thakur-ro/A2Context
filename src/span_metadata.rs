@@ -2,7 +2,7 @@
 
 use crate::{
     Availability, Basis, Call, ContextItem, ContextMetadata, DecisionScope, Evidence,
-    RecordedRequest, Relationship, RequestFragment, Rule,
+    PromptProcessing, RecordedRequest, Relationship, RequestFragment, Rule,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -14,6 +14,7 @@ const CANDIDATES: &str = "a2context.candidate_probes";
 const SHADOW: &str = "a2context.shadow_probes";
 const SCREENING: &str = "a2context.context_screening";
 pub(crate) const REQUEST: &str = "a2context.request.body";
+const PROMPT_PROCESSING: &str = "a2context.runtime.prompt";
 
 // Look up the spelling the producer actually sent so evidence links survive a rename.
 fn legacy_key(key: &str) -> Option<String> {
@@ -115,6 +116,40 @@ struct RequestSourceAnchor {
     request_source_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptReceipt {
+    version: u32,
+    request_sha256: String,
+    rendered_tokens: u32,
+    processed_tokens: u32,
+}
+
+fn prompt_processing(
+    request: &RecordedRequest,
+    raw: &Value,
+    receipt: Evidence,
+) -> Option<PromptProcessing> {
+    let report: PromptReceipt = match raw {
+        Value::String(text) if text.len() <= 512 => serde_json::from_str(text).ok()?,
+        Value::Object(_) => PromptReceipt::deserialize(raw).ok()?,
+        _ => return None,
+    };
+    if report.version != 1
+        || report.rendered_tokens == 0
+        || report.processed_tokens > report.rendered_tokens
+        || report.request_sha256 != crate::replay::sha256(request.body.as_bytes())
+    {
+        return None;
+    }
+    Some(PromptProcessing {
+        rendered_tokens: report.rendered_tokens,
+        processed_tokens: report.processed_tokens,
+        request: request.evidence.clone(),
+        receipt,
+    })
+}
+
 pub(crate) fn apply(call: &mut Call, metadata: &Value, field: impl Fn(&str) -> String) {
     let Some(attrs) = metadata.as_object() else {
         return;
@@ -133,8 +168,27 @@ pub(crate) fn apply(call: &mut Call, metadata: &Value, field: impl Fn(&str) -> S
         };
         // A truncated capture still leaves the trace usable.
         if captured.parse().is_ok() {
+            call.prompt_processing = attrs
+                .get(PROMPT_PROCESSING)
+                .and_then(|raw| prompt_processing(&captured, raw, evidence(PROMPT_PROCESSING)));
             call.recorded_request = Some(captured);
         }
+    }
+    if let Some((key, value)) = attribute(attrs, crate::pending::rendering::ATTRIBUTE) {
+        let report = match value {
+            Value::String(s) => serde_json::from_str(s),
+            v => crate::pending::rendering::text::Report::deserialize(v),
+        };
+        if let Ok(report) = report {
+            call.render_check = Some(crate::pending::rendering::text::Captured {
+                evidence: evidence(key),
+                report,
+            });
+        }
+    }
+    if let Some(raw) = attrs.get(crate::answer_check::ATTRIBUTE) {
+        call.answer_check =
+            crate::answer_check::capture(raw, evidence(crate::answer_check::ATTRIBUTE));
     }
     if let Some((key, value)) = attribute(attrs, SEMANTICS) {
         let evidence = evidence(key);
@@ -340,6 +394,15 @@ fn project_request_sources(
             .request_fragment
             .validate()
             .map_err(|error| format!("Request source {}: {error}", source.id))?;
+        if source.kind.as_deref() == Some("user_request")
+            && (source.role.as_deref() != Some("user")
+                || !is_user_message_text(&request, &source.request_fragment.pointer))
+        {
+            return Err(format!(
+                "Request source {} must point to user message text and declare role user",
+                source.id
+            ));
+        }
         let text = source.request_fragment.text(&request).ok_or_else(|| {
             format!(
                 "Request source {} does not identify a UTF-8 text range at {}",
@@ -366,6 +429,39 @@ fn project_request_sources(
         );
     }
     Ok(items)
+}
+
+fn is_user_message_text(request: &Value, pointer: &str) -> bool {
+    let path: Vec<_> = pointer.split('/').collect();
+    let (list, message, part) = match path.as_slice() {
+        ["", "input"] => return request["input"].is_string(),
+        ["", list @ ("messages" | "input"), message, "content"] => (*list, *message, None),
+        ["", list @ ("messages" | "input"), message, "content", part, "text"] => {
+            (*list, *message, Some(*part))
+        }
+        _ => return false,
+    };
+    let Some(message) = message
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| request[list].get(i))
+    else {
+        return false;
+    };
+    if message["role"].as_str() != Some("user") {
+        return false;
+    }
+    match part {
+        None => message["content"].is_string(),
+        Some(i) => i
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| message["content"].get(i))
+            .is_some_and(|part| {
+                matches!(part["type"].as_str(), Some("text" | "input_text"))
+                    && part["text"].is_string()
+            }),
+    }
 }
 
 type Slots<'a> = BTreeMap<(&'a str, Option<usize>, Option<usize>), Option<usize>>;

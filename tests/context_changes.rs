@@ -297,6 +297,7 @@ fn keeps_capture_gaps_and_uncertain_order_at_call_boundaries() {
     retrieve.retrieval = Some(Retrieval {
         label: "Search".into(),
         documents: Vec::new(),
+        reported_count: None,
     });
     let mut tool = step("tool", "2025-01-01T00:00:02Z");
     tool.decisions[0].kind = "tool_execution".into();

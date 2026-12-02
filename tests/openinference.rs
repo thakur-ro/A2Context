@@ -1,4 +1,4 @@
-use a2context::{inspect, otlp, replay, Availability};
+use a2context::{document_handoffs::request, inspect, otlp, replay, Availability};
 use serde_json::{json, Value};
 
 fn fixture() -> Value {
@@ -66,6 +66,7 @@ fn preserves_openinference_routing_tool_handoffs_and_guardrail_results() {
     );
     assert_eq!(reply.context[0].kind, "tool_call_response");
     assert_eq!(reply.tool_results[0].tool_call_id, "stock-1");
+    assert_eq!(reply.tool_results[0].evidence.message_index, Some(0));
     assert_eq!(
         reply.tool_results[0].evidence.field,
         reply.context[0].evidence.field
@@ -104,6 +105,92 @@ fn replays_a_structured_decision_against_its_captured_request() {
     assert_eq!(report.baseline_summary.matched, 2);
     assert_eq!(report.variants[0].difference_pp, Some(-100.0));
     replay::validate_report(&report, &runs).unwrap();
+}
+
+#[test]
+fn anchors_tool_proposals_in_a_structured_sdk_output() {
+    let mut export = fixture();
+    let chat = attrs(&mut export, 1);
+    chat.retain(|field| {
+        !field["key"]
+            .as_str()
+            .unwrap()
+            .starts_with("llm.output_messages.")
+    });
+    let response = json!([{"object":"response","output":[
+        {"type":"message","content":[{"type":"output_text","text":""}]},
+        {"type":"function_call","name":"look_up_inventory","call_id":"stock-1","arguments":"{\"sku\":\"MUG-42\"}"},
+        {"type":"message","name":"ignore","call_id":"untrusted","arguments":"{}"},
+        {"type":"function_call","name":"masked","call_id":"__REDACTED__","arguments":"{}"}
+    ]}]);
+    set(chat, "llm.system", "openai");
+    set(chat, "output.mime_type", "application/json");
+    set(chat, "output.value", &response.to_string());
+    let runs = otlp::import(&export).unwrap();
+    let [original, proposal] = &runs[0].calls[1].decisions[..] else {
+        panic!("expected the recorded envelope and one identified proposal");
+    };
+    assert_eq!(original.outcome, response);
+    assert_eq!(proposal.kind, "tool_call");
+    assert_eq!(proposal.tool_call_id.as_deref(), Some("stock-1"));
+    assert_eq!(proposal.outcome, json!({"sku":"MUG-42"}));
+    assert_eq!(
+        proposal.evidence.field,
+        "output.value#/0/output/1/arguments"
+    );
+}
+
+#[test]
+fn binds_flattened_instructions_to_matching_request_text() {
+    let mut export = fixture();
+    let chat = attrs(&mut export, 1);
+    let policy = "Vérify the receipt before looking up an order.";
+    let packet = json!({"messages":[
+        {"role":"system","content":policy},
+        {"role":"developer","content":[{"type":"text","text":"Ask for the order ID."}]}
+    ]});
+    set(chat, "a2context.request.body", &packet.to_string());
+    set(chat, "llm.input_messages.0.message.role", "system");
+    set(chat, "llm.input_messages.0.message.content", policy);
+    set(chat, "llm.input_messages.1.message.role", "developer");
+    set(
+        chat,
+        "llm.input_messages.1.message.contents.0.message_content.type",
+        "text",
+    );
+    set(
+        chat,
+        "llm.input_messages.1.message.contents.0.message_content.text",
+        "Ask for the order ID.",
+    );
+    let runs = otlp::import(&export).unwrap();
+    let receipts = request::received_instruction_messages(&runs[0].calls[1]);
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(
+        receipts[0].location,
+        request::Location::Unique {
+            pointer: "/messages/0/content".into(),
+            bytes: [0, policy.len()]
+        }
+    );
+    assert_eq!(
+        receipts[1].location,
+        request::Location::Unique {
+            pointer: "/messages/1/content/0/text".into(),
+            bytes: [0, "Ask for the order ID.".len()]
+        }
+    );
+
+    set(
+        attrs(&mut export, 1),
+        "llm.input_messages.0.message.content",
+        "Changed text",
+    );
+    let runs = otlp::import(&export).unwrap();
+    assert_eq!(
+        request::received_instruction_messages(&runs[0].calls[1]).len(),
+        1
+    );
 }
 
 #[test]

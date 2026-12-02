@@ -449,6 +449,8 @@ body[data-workspace="interview"] #workspace:has(.canvas-home:not(.workflow-home,
 .canvas-home [hidden], .canvas-answer:empty, .canvas-status:empty, .canvas-prompts:empty,
 .canvas-themes:empty, .has-answer .canvas-invitation, .has-answer .canvas-themes { display:none; }
 .canvas-lead { min-width:0; }
+.canvas-back { justify-self:start; background:none; border:0; padding:6px 0; color:var(--accent); font:inherit; cursor:pointer; }
+.canvas-back:hover { text-decoration:underline; }
 .canvas-home:not(.workflow-home) .canvas-lead { margin-top:clamp(18px,4vh,40px); }
 .canvas-lead p,.canvas-history,.canvas-feedback,.canvas-status,.canvas-answer-foot,.canvas-examples { font-size:.85rem; color:var(--muted); }
 .canvas-lead a2ui-surface { --a2ui-column-gap:18px; }
@@ -528,6 +530,12 @@ body[data-workspace="interview"] #workspace:has(.has-answer) #title { font-size:
 .canvas-evidence-sections a2ui-card h3 { font-weight:640; }
 .canvas-evidence-sections a2ui-card a2ui-basic-text { white-space:pre-wrap; }
 .canvas-evidence-sections a2ui-card button { gap:6px; }
+.canvas-lead .recommendation-feed a2ui-card {
+  --a2ui-card-background:var(--solid); --a2ui-card-padding:clamp(16px,3vw,25px);
+  background:var(--solid); border-radius:14px;
+}
+.canvas-lead .recommendation-feed a2ui-card a2ui-basic-column { --a2ui-column-gap:8px; }
+.canvas-lead .recommendation-feed a2ui-card h3 { font-size:clamp(1.12rem,2.1vw,1.4rem); line-height:1.3; }
 .canvas-answer-foot,.canvas-examples { display:flex; align-items:center; gap:8px 16px; flex-wrap:wrap; }
 .canvas-answer-foot { justify-content:space-between; }
 .canvas-answer-foot { padding-top:12px; border-top:1px solid var(--line); }
@@ -693,3 +701,37 @@ body[data-workspace="interview"] #workspace:has(.has-answer) #title { font-size:
 @media (max-width:500px) {
   .catalog-tree:not(:empty) { grid-template-columns:minmax(4rem,.9fr) minmax(12px,.2fr) minmax(0,1.4fr); }
 }
+
+.passage-order-quote { margin: .4rem 0; overflow-wrap: anywhere; }
+.passage-order-quote mark { background: var(--reading); color: inherit; text-decoration: underline; text-decoration-color: var(--mark); }
+
+.ambient-home { max-width: 51rem; margin-inline: auto; align-content: start; }
+.ambient-state { color: var(--muted, #555e66); font-size: .84rem; margin: .5rem 0 1.75rem; }
+.ambient-answers article { margin-block: .5rem 1.75rem; }
+.ambient-home h2 { font: inherit; font-size: clamp(1.35rem, 3vw, 2rem); font-weight: 560; letter-spacing: -.035em; line-height: 1.18; margin: .5rem 0; }
+.ambient-copy { font-size: 1.04rem; line-height: 1.62; max-width: 65ch; }
+.ambient-evidence { font-size: .88rem; border-block-end: 1px solid #dddfe3; padding: .4rem 0 .95rem; }
+.ambient-evidence summary { cursor: pointer; color: #455366; }
+.ambient-source { margin-block: 1rem; }
+.ambient-source code { display: block; overflow-wrap: anywhere; font-size: .78rem; }
+.ambient-source p { overflow-wrap: anywhere; margin-block: .3rem; }
+.ambient-question { font-weight: 600; margin: 1.5rem 0 .75rem; }
+.ambient-home .canvas-prompts { margin-block: .6rem; }
+.ambient-home .canvas-composer { margin-block: .65rem; }
+.ambient-home [hidden] { display: none; }
+.ambient-fact { border-inline-start: 2px solid #c4cbd3; padding-inline-start: .85rem; margin: .7rem 0; color: #424c57; line-height: 1.5; }
+.ambient-home { width:100%; margin:0; }
+.ambient-home .ambient-heading { margin:0; font-size:1.1rem; font-weight:620; letter-spacing:-.025em; }
+.ambient-brief .card, .ambient-card { margin:0; border:1px solid var(--line); border-radius:14px; background:var(--solid); }
+.ambient-card { display:grid; gap:10px; padding:clamp(16px,3vw,25px); }
+.ambient-brief article h2 { margin:0; font-size:clamp(1.14rem,2.1vw,1.45rem); line-height:1.28; }
+.ambient-brief .ambient-copy { color:var(--muted); font-size:var(--type-body); }
+.ambient-brief .ambient-evidence { border:0; padding:.35rem 0 0; }
+.ambient-brief :is(.ambient-evidence,.ambient-occurrences) summary { color:var(--muted); }
+.ambient-occurrences ul { margin-block:.5rem; padding-inline-start:1.4rem; }
+.ambient-occurrences li { padding-block:.2rem; }
+.ambient-occurrence-meta { display:block; color:var(--muted); font-size:.83em; }
+.ambient-investigate { justify-self:start; text-align:start; background:var(--mist); border:1px solid var(--line); border-radius:8px; color:var(--accent); padding:.55rem .8rem; font:inherit; cursor:pointer; }
+.ambient-brief .suggestion .ambient-investigate { margin-top:.7rem; }
+.ambient-home .ambient-state { margin:0; color:var(--muted); }
+body[data-workspace="interview"] #workspace:has(.ambient-home) #title { font-size:clamp(2rem,3.5vw,3rem); line-height:1.09; color:var(--ink); }

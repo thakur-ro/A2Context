@@ -186,16 +186,170 @@ fn baseline_check(run: &Run, report: &replay::Replay) -> Option<Observation> {
     ))
 }
 
-pub fn derive(
+pub(super) fn render_findings(
     run: &Run,
-    reports: &[replay::Replay],
-    activations: &[activation::Report],
+    call: &Call,
+    captured: &a2context::pending::rendering::text::Captured,
+    findings: &mut Vec<Observation>,
+) {
+    if let Some(measured) = captured.verified(call) {
+        for field in measured["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["status"] == "unchanged")
+        {
+            let group = json!([
+                "render_omission",
+                run.source,
+                run.organization_id,
+                run.user_id,
+                call.model,
+                measured["renderer_sha256"],
+                field["pointer"],
+                field["source_sha256"]
+            ]);
+            let detail = json!({"sources":[],"pointer":field["pointer"],"source_sha256":field["source_sha256"],"renderer":measured["renderer"],
+                        "renderer_sha256":measured["renderer_sha256"],"bytes":measured["baseline_bytes"],"control":measured["control_pointer"],
+                        "request":call.recorded_request.as_ref().map(|r|&r.evidence),"measurement":captured.evidence});
+            let observation = occurrence("render_omission", group, call, detail);
+            if !findings
+                .iter()
+                .any(|other| other.group == observation.group && other.call_id == call.id)
+            {
+                findings.push(observation);
+            }
+        }
+    }
+}
+
+fn structural(
+    run: &Run,
+    recorded: Option<&a2context::otlp::StoredTrace>,
+    whole_trace: bool,
 ) -> Result<Vec<Observation>, String> {
-    let mut findings = Vec::new();
+    let mut findings = super::tool_errors::findings(run, recorded, whole_trace);
+    if whole_trace {
+        findings
+            .extend(recorded.and_then(|capture| super::tool_dispatch_limit::finding(run, capture)));
+    }
     for call in &run.calls {
+        if let Some(status) = call.inference_error.as_ref().filter(|_| {
+            call.decisions.is_empty()
+                && call.completed_choice.is_none()
+                && call.output_limit.is_empty()
+        }) {
+            findings.push(occurrence(
+                "inference_error",
+                json!([
+                    "model-call-error",
+                    run.source,
+                    run.organization_id,
+                    call.model
+                ]),
+                call,
+                json!({"sources":[],"status_evidence":status,"model":call.model,
+                       "request_evidence":call.recorded_request.as_ref().map(|request| &request.evidence)}),
+            ));
+        }
+        if let Some(receipt) = call
+            .prompt_processing
+            .as_ref()
+            .filter(|receipt| receipt.processed_tokens < receipt.rendered_tokens)
+        {
+            let mut detail = json!({"sources":[],"prompt_processing":receipt});
+            if !call.output_limit.is_empty() {
+                detail["finish_evidence"] = json!(call.output_limit);
+            }
+            findings.push(occurrence(
+                "prompt_truncation",
+                json!([
+                    "prompt_truncation",
+                    run.source,
+                    run.organization_id,
+                    call.model
+                ]),
+                call,
+                detail,
+            ));
+        } else if !call.output_limit.is_empty() {
+            findings.push(occurrence(
+                "output_limit",
+                json!([
+                    "output-limit-v1",
+                    run.source,
+                    run.organization_id,
+                    call.model
+                ]),
+                call,
+                json!({"sources":[],"finish_evidence":call.output_limit,"model":call.model}),
+            ));
+        }
+        if let Some(captured) = &call.render_check {
+            render_findings(run, call, captured, &mut findings);
+        }
+        if let Some(detail) = a2context::answer_field::assess(run, call) {
+            let group = json!([
+                "answer_field",
+                run.source,
+                run.organization_id,
+                run.user_id,
+                call.model,
+                detail["requested"],
+                detail["cell"]["field"],
+                detail["retrieval"].is_string()
+            ]);
+            findings.push(occurrence("answer_field", group, call, detail));
+        }
+        if let Some(detail) = a2context::scoped_observation::assess(run, call) {
+            let group = json!([
+                "scoped-observation-v1",
+                run.source,
+                run.organization_id,
+                call.model,
+                detail["contract"],
+                detail["schema_digest"],
+                detail["reason"]
+            ]);
+            findings.push(occurrence("scoped_observation", group, call, detail));
+        }
+        if let Some(detail) = a2context::answer_check::assess(call) {
+            let group = json!([
+                "answer-check-v1",
+                run.source,
+                run.organization_id,
+                call.model,
+                detail["check_id"],
+                detail["check_version"],
+                detail["reply"]["scope_pointer"],
+                detail["reply"]["value_pointer"],
+                detail["reason"]
+            ]);
+            findings.push(occurrence("answer_check", group, call, detail));
+        }
+        if let Some(claim) =
+            replay::received_quantity::assess(call).filter(|c| c["present"] == false)
+        {
+            findings.push(occurrence(
+                "missing_quantity",
+                json!([
+                    "received-extremum-v1",
+                    run.source,
+                    run.organization_id,
+                    call.model,
+                    claim["tool"],
+                    claim["field"],
+                    claim["operation"]
+                ]),
+                call,
+                json!({"claim":claim,"sources":[]}),
+            ));
+        }
         findings.extend(super::capability::finding(run, call));
         findings.extend(super::citation::finding(run, call));
         findings.extend(super::reference_links::finding(run, call));
+        findings.extend(super::citation_passages::finding(run, call));
+        findings.extend(super::repeated_tool_error::finding(run, call));
         findings.extend(super::tool_proposal::findings(run, call));
         if let Some(issue) = super::tool_reference_score::witness(call) {
             let reason = match issue["matching_prior_calls"].as_u64() {
@@ -206,7 +360,14 @@ pub fn derive(
             findings.push(occurrence(
                 "tool_reference",
                 json!([
-                    "chat-tool-result-reference-v1",
+                    if issue["pointer"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("/input/"))
+                    {
+                        "responses-tool-result-reference-v1"
+                    } else {
+                        "chat-tool-result-reference-v1"
+                    },
                     run.source,
                     run.organization_id,
                     reason
@@ -331,6 +492,97 @@ pub fn derive(
                 json!({"sources": [source(entries[0]), source(entries[1])], "copies": entries.len(), "dialogue_only": dialogue_only})));
         }
     }
+    super::tool_proposal::attach(run, &mut findings);
+    Ok(findings)
+}
+
+fn attach_workflow_error(
+    run: &Run,
+    failure: a2context::otlp::WorkflowFailure<'_>,
+    findings: &mut Vec<Observation>,
+) {
+    let a2context::otlp::WorkflowFailure {
+        boundary,
+        response,
+        failed_step,
+    } = failure;
+    let response_anchor = response.and_then(|call| {
+        call.completed_choice
+            .as_ref()
+            .map(|choice| &choice.evidence)
+            .or_else(|| call.output_limit.first())
+            .or_else(|| call.decisions.first().map(|decision| &decision.evidence))
+    });
+    let detail = json!({
+        "sources": [], "status_evidence": boundary.error, "reported_error": boundary.error_type,
+        "end_evidence": boundary.evidence, "ended_at": boundary.ended_at, "last_response": response_anchor,
+        "application_reply_captured": boundary.response.is_some(),
+    });
+    if let Some(step) = failed_step {
+        if let Some(item) = findings.iter_mut().find(|item| {
+            item.call_id == step.id && matches!(item.kind, "tool_error" | "inference_error")
+        }) {
+            item.detail["workflow_status"] = detail;
+            item.action = super::recommendations::action(item.kind, &item.detail);
+        }
+        return;
+    }
+    let Some(call) = response else { return };
+    let group = json!([
+        "workflow-error-v1",
+        run.source,
+        run.organization_id,
+        call.model,
+        boundary.error_type.as_ref().map(|kind| &kind.name)
+    ]);
+    let mut item = occurrence("workflow_error", group, call, detail);
+    item.observed = Some(boundary.ended_at);
+    findings.push(item);
+}
+
+pub fn derive(
+    run: &Run,
+    reports: &[replay::Replay],
+    activations: &[activation::Report],
+    recorded: Option<&a2context::otlp::StoredTrace>,
+) -> Result<Vec<Observation>, String> {
+    let mut findings = if run.span_conversations.is_empty() {
+        structural(run, recorded, true)?
+    } else {
+        // Structural checks may join several calls. Give each check only its own history.
+        let mut groups = BTreeMap::new();
+        for call in &run.calls {
+            let scope = run.conversation_scope(&call.id);
+            let view = groups.entry(scope).or_insert_with(|| Run {
+                schema_version: run.schema_version,
+                id: run.id.clone(),
+                source: run.source.clone(),
+                organization_id: run.organization_id.clone(),
+                user_id: run.user_id.clone(),
+                conversation_id: match scope {
+                    a2context::ConversationScope::Conversation(id) => Some(id.to_owned()),
+                    _ => None,
+                },
+                span_conversations: BTreeMap::new(),
+                calls: Vec::new(),
+                spans: Vec::new(),
+            });
+            view.calls.push(call.clone());
+        }
+        for span in &run.spans {
+            if let Some(view) = groups.get_mut(&run.conversation_scope(&span.id)) {
+                view.spans.push(span.clone());
+            }
+        }
+        let mut observations = Vec::new();
+        for view in groups.values() {
+            observations.extend(structural(view, recorded, false)?);
+        }
+        observations
+    };
+    if let Some(failure) = recorded.and_then(|capture| capture.workflow_failure(run)) {
+        attach_workflow_error(run, failure, &mut findings);
+    }
     let structural_count = findings.len();
     findings.extend(
         reports
@@ -396,6 +648,31 @@ pub fn derive(
                        "runner": group.comparison.runner_id, "model": group.comparison.model,
                        "single_edits":single_edits, "joint_only":joint_only, "outcome": group.comparison.decision_label, "match_rule": group.comparison.match_rule,
                        "sampling_design": group.comparison.sampling_design});
+            if replay::follow_through::is_experiment(report) {
+                let Some(result) = replay::follow_through::effect(run, call, report) else {
+                    continue;
+                };
+                detail["follow_through"] = result;
+            }
+            if report
+                .variants
+                .iter()
+                .any(|v| v.intervention.operation == replay::Operation::SwapToolDefinitions)
+            {
+                if edit != "control" {
+                    continue;
+                }
+                let Some(mut result) = replay::catalog_order::effect(run, call, report) else {
+                    continue;
+                };
+                result["original_proposal"] = json!(
+                    super::outcomes::consistent(&report.baseline).map(super::outcomes::preview)
+                );
+                result["edited_proposal"] =
+                    json!(super::outcomes::consistent(&report.variants[0].trials)
+                        .map(super::outcomes::preview));
+                detail["catalog_order"] = result;
+            }
             let input = if let Some(captured) = &call.recorded_request {
                 use std::collections::btree_map::Entry;
                 Some(match captured_inputs.entry(call.id.as_str()) {
@@ -430,6 +707,47 @@ pub fn derive(
                     }
                     detail["response_pair"] =
                         json!(super::outcomes::compare(&report.baseline, &variant.trials));
+                    if report.match_rule == replay::MatchRule::ToolCount {
+                        let original = super::outcomes::stable_tool_count(&report.baseline);
+                        let edited = super::outcomes::stable_tool_count(&variant.trials);
+                        if let Some((original, edited)) =
+                            original.zip(edited).filter(|(a, b)| a != b)
+                        {
+                            detail["tool_count_change"] = json!({"original":original,"edited":edited,
+                                "pointer":variant.intervention.pointer,"trials":report.baseline.len()});
+                        }
+                    }
+                    if variant.intervention.operation == replay::Operation::ReplaceJson
+                        && report.match_rule == replay::MatchRule::KindAndLabel
+                        && report.variants.len() == 1
+                    {
+                        if let Some(plan) = replay::catalog::plan(run, &call.id)
+                            .filter(|p| p.case.interventions[0] == variant.intervention)
+                        {
+                            detail["catalog_edit"] = json!({
+                                "tool":plan.reference.function,"unlisted":plan.reference.referenced_function,
+                                "sentence":plan.reference.sentence,"pointer":plan.reference.description_pointer,"bytes":plan.reference.text_range,
+                                "original_tools":super::outcomes::proposed_tools(&report.baseline),
+                                "edited_tools":super::outcomes::proposed_tools(&variant.trials)
+                            });
+                        }
+                    }
+                    if let Some(change) = replay::value_edit::effect(run, call, report, variant) {
+                        detail["value_edit"] = change;
+                    }
+                    if let Some(change) = replay::tool_order::effect(run, call, report) {
+                        detail["tool_record_order"] = change;
+                    }
+                    if let Some(change) = replay::retrieval_expansion::effect(run, call, report) {
+                        detail["retrieval_expansion"] = change;
+                    }
+                    if let Some(change) = replay::retrieval_order::effect(run, call, report) {
+                        detail["retrieval_order"] = change;
+                    } else if let Some((key, receipt)) =
+                        replay::retrieval_order::presentation_receipt(run, call, report, variant)
+                    {
+                        detail[key] = receipt;
+                    }
                     detail["baseline_answer"] =
                         json!(super::replacement::consistent_answer(&report.baseline));
                     detail["edited_answer"] =
@@ -503,7 +821,7 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(run.calls[0].context.len(), 10);
-        let observations = derive(&run, &[], &[]).unwrap();
+        let observations = derive(&run, &[], &[], None).unwrap();
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].kind, "duplicate");
         assert_eq!(observations[0].detail["sources"][0]["id"], "input:4:0");
@@ -522,7 +840,7 @@ mod tests {
         let mut repeated_conversations = BTreeSet::new();
         for run in &runs {
             calls += run.calls.len();
-            for observation in derive(run, &[], &[]).unwrap() {
+            for observation in derive(run, &[], &[], None).unwrap() {
                 assert_eq!(observation.kind, "duplicate");
                 assert_eq!(observation.detail["dialogue_only"], true);
                 repeated_calls.insert((&run.id, observation.call_id));

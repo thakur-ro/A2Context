@@ -35,6 +35,7 @@ pub fn import_row(row: &Value) -> Result<Run, String> {
         source: format!("exgentic:{benchmark}"),
         organization_id: None,
         user_id: None,
+        span_conversations: Default::default(),
         conversation_id: Some(session.to_owned()),
         calls,
         spans: Vec::new(),

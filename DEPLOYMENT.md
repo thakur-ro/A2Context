@@ -10,6 +10,25 @@ From the checkout, run `make verify-image` with Make, Docker and Python 3.11 or 
 
 To test an image you have already built, run `python3 scripts/check_image.py --image YOUR_IMAGE`. To run the source and detector checks, use `make check`. [Contributor setup](CONTRIBUTING.md) · [Exporter interoperability and load tests](docs/validation.md)
 
+## Run the optional companion image
+
+Run `make verify-ambient-image` to build both images and test them together. The smoke test uses an isolated loopback model fixture and checks captured evidence, token counts, and recovery after replacing the companion container. A passing run ends with `PASS companion image`. Use `make ambient-image` to build just the companion.
+
+Run the companion in the receiver's network namespace. It listens on loopback port 8041 and writes to `/state/ambient.sqlite`. Mount a volume writable by UID 10001 so the analyst retains its position and usage totals after a restart. The receiver needs its own separate volume and content capture for model-based diagnosis. Give the companion a loopback HTTP model endpoint in the shared namespace or an HTTPS endpoint approved for the captured data.
+
+For Docker, set `ANALYST_MODEL` and `ANALYST_ENDPOINT` for your provider. The example uses a receiver container named `a2context`.
+
+```sh
+docker volume create a2context-ambient-state
+docker run --rm --network container:a2context --read-only \
+  --mount type=volume,src=a2context-ambient-state,dst=/state \
+  a2context-ambient:local --model "$ANALYST_MODEL" --endpoint "$ANALYST_ENDPOINT"
+```
+
+For a pod, add the companion as a separate container and port-forward 8041 to use its dashboard. Supply `A2CONTEXT_CHAT_KEY` from your deployment secret if the model requires bearer authentication. Continue exporting OTLP to port 8040. [Companion settings and measurements](docs/chat-canvas.md#run-the-ambient-analyst)
+
+For latency-sensitive workflows, point `--endpoint` at model capacity reserved for diagnosis. Asynchronous export keeps the receiver outside the request path. The analyst and application can still contend for shared model capacity. Compare application latency with your existing exporter and with the analyst active before rolling it out.
+
 ## Connect the application
 
 Place both processes in the same network namespace. On the application’s existing OpenTelemetry batch exporter, set the trace protocol to `http/protobuf` and the traces endpoint to `http://127.0.0.1:8040/v1/traces`. If you already send to LangSmith or another backend, fan out at your Collector so both destinations receive the intended telemetry. Send stable conversation and source IDs. Content capture is off by default. Enable it explicitly on a suitably redacted stream to compare source text and trial outputs. [Collector configuration and capture settings](docs/sidecar.md#fan-out-without-changing-observability-platforms)

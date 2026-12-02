@@ -10,7 +10,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.id_generator import IdGenerator
-from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
+from opentelemetry.trace import NonRecordingSpan, SpanContext, Status, StatusCode, TraceFlags, set_span_in_context
 
 
 class FixtureIds(IdGenerator):
@@ -46,6 +46,8 @@ def emit(document, endpoint):
                     start = int(record["startTimeUnixNano"])
                     span = tracer.start_span(record["name"], context=context, start_time=start,
                                              attributes=attributes(record["attributes"]))
+                    if record.get("status", {}).get("code") in (2, "STATUS_CODE_ERROR"):
+                        span.set_status(Status(StatusCode.ERROR, record["status"].get("message")))
                     span.end(end_time=int(record.get("endTimeUnixNano", start + 1)))
             assert provider.force_flush(timeout_millis=5000)
         finally:

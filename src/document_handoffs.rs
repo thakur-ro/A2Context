@@ -1,5 +1,7 @@
 //! Compare captured document evidence within an individual trace.
 
+pub mod request;
+
 use crate::{Availability, ContextItem, Run};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -50,7 +52,7 @@ pub(crate) fn link<'a>(runs: impl Iterator<Item = &'a Run>) -> Vec<DocumentHando
                 for item in &retrieval.documents {
                     if let Some(identity) = &item.document_identity {
                         documents
-                            .entry(identity.id.as_str())
+                            .entry((run.conversation_scope(&call.id), identity.id.as_str()))
                             .or_default()
                             .push(Candidate {
                                 origin: RetrievalOrigin {
@@ -71,11 +73,9 @@ pub(crate) fn link<'a>(runs: impl Iterator<Item = &'a Run>) -> Vec<DocumentHando
         for call in &run.calls {
             let start = instant(call.started_at.as_deref());
             for item in &call.context {
-                let Some(candidates) = item
-                    .document_identity
-                    .as_ref()
-                    .and_then(|document| documents.get(document.id.as_str()))
-                else {
+                let Some(candidates) = item.document_identity.as_ref().and_then(|document| {
+                    documents.get(&(run.conversation_scope(&call.id), document.id.as_str()))
+                }) else {
                     continue;
                 };
                 let eligible = candidates.iter().filter(|candidate| {

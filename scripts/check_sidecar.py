@@ -104,6 +104,201 @@ def root_span(child):
             "attributes": []}
 
 
+def check_workflow_boundary(binary, folder):
+    child = case_span("closed-workflow", "undeclared")
+    start = int(child["startTimeUnixNano"])
+    child["endTimeUnixNano"] = str(start + 100)
+    root = root_span(child)
+    root["endTimeUnixNano"] = str(start + 300)
+    response = "This is the message that the application returned."
+    task = "What did the user originally request?"
+    body = json.dumps({"model": "fixture", "messages": [{"role": "user", "content": task}]})
+    child["attributes"] += attrs({"a2context.request.body": body})
+    field = "a2context.application.response"
+    task_field = "a2context.application.task"
+    root["attributes"] = attrs({field: response, task_field: task})
+    trace = "otlp:" + child["traceId"]
+    with server(binary, folder / "workflow-boundary.sqlite", "--retain-days", "365", "--capture-content") as base:
+        def read():
+            return get(base, "trace", id=trace, workflow_boundary="true", request_receipts="true")
+
+        send_traces(base, export(child))
+        first = read()
+        assert first["workflow_boundary"] is None
+        assert first["request_receipts"] is None
+        send_traces(base, export(root))
+        current = read()
+        witness = current["workflow_boundary"]
+        assert current["revision"] > first["revision"]
+        assert witness["captured_spans"] == 2
+        assert witness["evidence"]["span_id"] == root["spanId"]
+        assert witness["evidence"]["field"] == "endTimeUnixNano"
+        assert witness["response"] == {"text": response, "evidence": {
+            "span_id": root["spanId"], "field": field, "message_index": None, "part_index": None,
+        }}
+        assert witness["task"] == {"text": task, "evidence": {
+            "span_id": root["spanId"], "field": task_field, "message_index": None, "part_index": None,
+        }}
+        assert current["request_receipts"] == [{"call": child["spanId"], "request": {"body": body, "evidence": {
+            "span_id": child["spanId"], "field": "a2context.request.body", "message_index": None, "part_index": None,
+        }}}]
+        default = get(base, "trace", id=trace)
+        assert "workflow_boundary" not in default and "request_receipts" not in default
+        assert "recorded_request" not in default["trace"]["calls"][0]
+        late = {**child, "spanId": "3333333333333333", "endTimeUnixNano": str(start + 200)}
+        late["attributes"] = [field for field in child["attributes"] if field["key"] != "a2context.request.body"]
+        send_traces(base, export(late))
+        current = read()
+        assert current["workflow_boundary"]["captured_spans"] == 3
+        assert current["request_receipts"] is None
+        send_traces(base, export({**late, "spanId": "4444444444444444", "endTimeUnixNano": str(start + 400)}))
+        changed = read()
+        assert changed["revision"] > current["revision"] and changed["workflow_boundary"] is None
+
+        unwrapped = case_span("single-model-call", "undeclared")
+        unwrapped.pop("parentSpanId")
+        unwrapped["endTimeUnixNano"] = str(int(unwrapped["startTimeUnixNano"]) + 100)
+        send_traces(base, export(unwrapped))
+        assert get(base, "trace", id="otlp:" + unwrapped["traceId"], workflow_boundary="true")["workflow_boundary"] is None
+    redacted = folder / "workflow-boundary-redacted.sqlite"
+    with server(binary, redacted, "--retain-days", "365") as base:
+        send_traces(base, export(child, root))
+        redacted_view = get(base, "trace", id=trace, workflow_boundary="true", request_receipts="true")
+        assert "request_receipts" not in redacted_view
+        witness = redacted_view["workflow_boundary"]
+        assert witness["captured_spans"] == 2 and "response" not in witness and "task" not in witness
+    with sqlite3.connect(redacted) as db:
+        [raw, run] = db.execute("SELECT raw,run FROM traces WHERE id=?", (trace,)).fetchone()
+        assert all(value not in raw and value not in run for value in (task, response))
+    print("Verified workflow tasks and responses, redaction, late spans and inference-only traces.")
+
+
+def check_workflow_error(binary, folder, browser=False):
+    child = case_span("workflow-after-reply", "undeclared")
+    start = int(child["startTimeUnixNano"])
+    child["endTimeUnixNano"] = str(start + 100)
+    child["attributes"] += attrs({"gen_ai.output.messages": json.dumps([
+        {"role": "assistant", "finish_reason": "stop", "parts": [{"type": "text", "content": "Prepared reply"}]},
+    ])})
+    root = root_span(child)
+    root["endTimeUnixNano"] = str(start + 400)
+    root["status"] = {"code": "STATUS_CODE_ERROR", "message": "private application error text"}
+    root["attributes"] = attrs({"error.type": "ResponseFormattingError"})
+    trace = "otlp:" + child["traceId"]
+    database = folder / "workflow-error.sqlite"
+    options = ("--retain-days", "365", "--capture-content")
+    with server(binary, database, *options) as base:
+        send_traces(base, export(child))
+        assert not get(base, "findings", kind="workflow_error")["rows"]
+        send_traces(base, export(root))
+        row, = get(base, "findings", kind="workflow_error", workflow="policy-workflow")["rows"]
+        detail = row["evidence"]["detail"]
+        boundary = get(base, "trace", id=trace, workflow_boundary="true")["workflow_boundary"]
+        assert row["evidence"]["call_id"] == child["spanId"] and row["occurrences"] == 1
+        assert detail["status_evidence"] == boundary["error"]
+        assert detail["status_evidence"]["span_id"] == root["spanId"]
+        assert detail["status_evidence"]["field"] == "status.code"
+        assert detail["reported_error"] == boundary["error_type"]
+        assert detail["reported_error"]["name"] == "ResponseFormattingError"
+        assert detail["end_evidence"] == boundary["evidence"]
+        assert detail["ended_at"] == boundary["ended_at"]
+        assert detail["last_response"]["span_id"] == child["spanId"]
+        assert detail["application_reply_captured"] is False
+        send_traces(base, export(child, root))
+        assert get(base, "findings", kind="workflow_error")["rows"][0]["occurrences"] == 1
+        if browser:
+            subprocess.run(["node", ROOT / "tests/workflow-error-browser.mjs", base, root["spanId"], child["spanId"]], check=True)
+    with server(binary, database, *options) as base:
+        assert get(base, "findings", kind="workflow_error")["rows"][0]["id"] == row["id"]
+        tied = {**child, "spanId": "ad40000000000002"}
+        send_traces(base, export(tied))
+        assert not get(base, "findings", kind="workflow_error")["rows"]
+        latest = {**child, "spanId": "ad40000000000003", "endTimeUnixNano": str(start + 150)}
+        send_traces(base, export(latest))
+        matched, = get(base, "findings", kind="workflow_error")["rows"]
+        assert matched["evidence"]["detail"]["last_response"]["span_id"] == latest["spanId"]
+        later = {**child, "spanId": "ad40000000000001", "startTimeUnixNano": str(start + 200),
+                 "endTimeUnixNano": str(start + 300), "status": {"code": 2},
+                 "attributes": attrs({"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "validate_output"})}
+        send_traces(base, export(later))
+        assert not get(base, "findings", kind="workflow_error")["rows"]
+        failed, = get(base, "findings", kind="tool_error")["rows"]
+        workflow_status = failed["evidence"]["detail"]["workflow_status"]
+        assert workflow_status["status_evidence"]["span_id"] == root["spanId"]
+        assert workflow_status["last_response"]["span_id"] == latest["spanId"]
+    redacted = folder / "workflow-error-redacted.sqlite"
+    with server(binary, redacted, "--retain-days", "365") as base:
+        send_traces(base, export(child, root))
+        boundary = get(base, "trace", id=trace, workflow_boundary="true")["workflow_boundary"]
+        assert boundary["error"]["span_id"] == root["spanId"] and "error_type" not in boundary
+    with sqlite3.connect(redacted) as db:
+        raw, run = db.execute("SELECT raw,run FROM traces WHERE id=?", (trace,)).fetchone()
+        assert all(s not in raw + run for s in ("Prepared reply", "ResponseFormattingError", "private application error text"))
+    print("Verified root error status, last model response, late tool error, restart and redaction.")
+
+
+def check_failed_inference_boundary(binary, folder, browser=False):
+    failed = case_span("workflow-after-model-error", "undeclared")
+    start = int(failed["startTimeUnixNano"])
+    task = "Find the latest receipt"
+    request = json.dumps({"model": "fixture", "messages": [{"role": "user", "content": task}]})
+    failed["endTimeUnixNano"] = str(start + 100)
+    failed["status"] = {"code": 2}
+    failed["attributes"] += attrs({"a2context.request.body": request})
+    root = root_span(failed)
+    root["endTimeUnixNano"] = str(start + 400)
+    root["status"] = {"code": 2}
+    root["attributes"] = attrs({"error.type": "ModelHTTPError"})
+    wrapper = {**failed, "spanId": "ad40000000000006", "startTimeUnixNano": str(start - 50),
+               "endTimeUnixNano": str(start + 150),
+               "attributes": attrs({"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "extract_fields"})}
+    failed["parentSpanId"] = wrapper["spanId"]
+    trace = "otlp:" + failed["traceId"]
+    database = folder / "workflow-after-model-error.sqlite"
+    options = ("--retain-days", "365", "--capture-content")
+    with server(binary, database, *options) as base:
+        def read():
+            row, = get(base, "findings", kind="inference_error")["rows"]
+            return row
+
+        send_traces(base, export(failed, wrapper))
+        original = read()
+        assert "workflow_status" not in original["evidence"]["detail"]
+        send_traces(base, export(root))
+        linked = read()
+        detail = linked["evidence"]["detail"]
+        boundary = get(base, "trace", id=trace, workflow_boundary="true")["workflow_boundary"]
+        assert linked["id"] == original["id"] and linked["occurrences"] == 1
+        assert detail["status_evidence"]["span_id"] == failed["spanId"]
+        assert detail["workflow_status"]["status_evidence"] == boundary["error"]
+        assert detail["workflow_status"]["reported_error"] == boundary["error_type"]
+        assert detail["request_evidence"]["field"] == "a2context.request.body"
+        assert not detail["workflow_status"].get("last_response")
+        assert not get(base, "findings", kind="workflow_error")["rows"]
+        send_traces(base, export(failed, wrapper, root))
+        assert read() == linked
+        if browser:
+            subprocess.run(["node", ROOT / "tests/workflow-error-browser.mjs", base, root["spanId"], failed["spanId"], "inference"], check=True)
+    with sqlite3.connect(database) as sql:
+        sql.execute("PRAGMA user_version=112")
+        sql.execute("UPDATE observations SET detail=json_remove(detail,'$.workflow_status','$.request_evidence') WHERE kind='inference_error'")
+    with server(binary, database, *options) as base:
+        assert read() == linked
+        competing = {**failed, "spanId": "ad40000000000004"}
+        send_traces(base, export(competing))
+        assert "workflow_status" not in read()["evidence"]["detail"]
+        retry = {**failed, "spanId": "ad40000000000005", "parentSpanId": root["spanId"], "startTimeUnixNano": str(start + 200),
+                 "endTimeUnixNano": str(start + 300), "status": {"code": 1}}
+        retry["attributes"] = failed["attributes"] + attrs({"gen_ai.output.messages": json.dumps([
+            {"role": "assistant", "finish_reason": "stop", "parts": [{"type": "text", "content": "Prepared reply"}]},
+        ])})
+        send_traces(base, export(retry))
+        assert "workflow_status" not in read()["evidence"]["detail"]
+        row, = get(base, "findings", kind="workflow_error")["rows"]
+        assert row["evidence"]["call_id"] == retry["spanId"]
+    print("Verified model and enclosing error evidence, re-export, restart, ambiguous calls and later model recovery.")
+
+
 @contextmanager
 def server(binary, db, *flags):
     with socket.socket() as sock:
@@ -145,7 +340,7 @@ def check_capture(binary, folder, producer_python=None):
         assert not get(base, "findings")["rows"]
         gap, = get(base, "conversations-without-findings")["rows"]
         assert gap["trace"] == trace_id and gap["calls"] == 1 and gap["with_text"] == 0
-        assert get(base, "health")["coverage"] == {"traces": 1, "inference_spans": 1, "with_inputs": 0, "with_request": 0, "with_rules": 0}
+        assert get(base, "health")["coverage"] == {"traces": 1, "inference_spans": 1, "with_inputs": 0, "with_request": 0, "with_rules": 0, "with_request_and_output": 0}
         rows = get(base, "traces", workflow="policy-workflow", meta_key="deployment.environment.name", meta_value="validation")["rows"]
         assert [row["id"] for row in rows] == [trace_id]
         assert not get(base, "traces", meta_key="private.token", meta_value="secret-would-be-redacted")["rows"]
@@ -183,6 +378,29 @@ def check_first_recommendation(binary, folder, python):
                 "confirmation-cache", "latest-customer-choice",
             }
             assert get(base, "health")["coverage"]["with_rules"] == count
+
+
+def check_repeated_dialogue(binary, folder, browser=False):
+    span = case_span("repeated-dialogue", "undeclared")
+    span["attributes"] = attrs({
+        "gen_ai.operation.name": "chat", "gen_ai.conversation.id": "address-change",
+        "gen_ai.input.messages": json.dumps([
+            {"role": "user", "parts": [{"type": "text", "content": "Use my new address."}]},
+            {"role": "assistant", "parts": [{"type": "text", "content": "Can you confirm?"}]},
+            {"role": "user", "parts": [{"type": "text", "content": "Use my new address."}]},
+        ]),
+    })
+    with server(binary, folder / "repeated-dialogue.sqlite", "--capture-content") as base:
+        send_traces(base, export(span))
+        assert get(base, "findings")["rows"] == []
+        assert get(base, "summary")["recommendations"] == 0
+        assert get(base, "impact")["without_findings"] == 1
+        repeat, = get(base, "findings", kind="duplicate")["rows"]
+        assert repeat["evidence"]["detail"]["dialogue_only"]
+        assert get(base, "findings", group=repeat["id"])["rows"] == [repeat]
+        assert get(base, "summary", kind="duplicate")["recommendations"] == 1
+        if browser:
+            subprocess.run(["node", ROOT / "tests/repeated-dialogue-browser.mjs", base], check=True)
 
 
 def check_thread_calls(binary, folder):
@@ -309,6 +527,52 @@ def check_thread_calls(binary, folder):
         assert get(base, "activity-search", q="rejected")["rows"] == []
 
 
+def check_response_segments(binary, folder):
+    first = case_span("split-reply", "undeclared")
+    start = int(first["startTimeUnixNano"])
+    first["endTimeUnixNano"] = str(start + 100)
+    root = root_span(first)
+    root["endTimeUnixNano"] = str(start + 400)
+    final = {**first, "spanId": "3333333333333333", "startTimeUnixNano": str(start + 200),
+             "endTimeUnixNano": str(start + 300)}
+    opening, answer = "Checking café records. ", "There are two records."
+
+    def output(text, reason, *parts):
+        return attrs({"gen_ai.output.messages": json.dumps([{"role": "assistant", "finish_reason": reason,
+                      "parts": [{"type": "text", "content": text}, *parts]}])})
+
+    first["attributes"] = first["attributes"] + output(opening, "tool_calls", {
+        "type": "tool_call", "name": "lookup", "id": "first", "arguments": {}})
+    final["attributes"] = final["attributes"] + output(answer, "stop")
+    root["attributes"] = attrs({"a2context.application.response": opening + answer})
+    boundary_id = "otlp:" + first["traceId"]
+    with server(binary, folder / "reply-parts.sqlite", "--capture-content") as base:
+        def boundary():
+            return get(base, "trace", id=boundary_id, workflow_boundary="true")["workflow_boundary"]
+
+        send_traces(base, export(root, final))
+        assert "response_segments" not in boundary()
+        send_traces(base, export(first))
+        parts = boundary()["response_segments"]
+        assert [part["call"] for part in parts] == [first["spanId"], final["spanId"]]
+        assert all(p["evidence"]["field"] == "gen_ai.output.messages" and p["evidence"]["message_index"] == 0
+                   and p["evidence"]["part_index"] == 0 for p in parts)
+        raw = (opening + answer).encode()
+        assert [raw[slice(*p["bytes"])].decode() for p in parts] == [opening, answer]
+        overlap = {**final, "spanId": "4444444444444444", "startTimeUnixNano": str(start + 50)}
+        send_traces(base, export(overlap))
+        assert "response_segments" not in boundary()
+    with server(binary, folder / "changed-reply.sqlite", "--capture-content") as base:
+        changed = {**root, "attributes": attrs({"a2context.application.response": opening + "\n" + answer})}
+        send_traces(base, export(first, final, changed))
+        seen = get(base, "trace", id=boundary_id, workflow_boundary="true")["workflow_boundary"]
+        assert "response_segments" not in seen
+    with server(binary, folder / "redacted-reply.sqlite") as base:
+        send_traces(base, export(first, final, root))
+        seen = get(base, "trace", id=boundary_id, workflow_boundary="true")["workflow_boundary"]
+        assert "response_segments" not in seen and "response" not in seen
+
+
 def check_tool_handoffs(binary, db):
     receiver = case_span("handoff", "undeclared")
     start = CLOCK * 10**9
@@ -389,9 +653,14 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         check_capture(args.binary.resolve(), folder, args.sdk_python)
+        check_repeated_dialogue(args.binary.resolve(), folder)
         check_thread_calls(args.binary.resolve(), folder)
         check_tool_handoffs(args.binary.resolve(), folder / "tools.sqlite")
         check_conversation_population(args.binary.resolve(), folder / "population.sqlite")
+        check_workflow_boundary(args.binary.resolve(), folder)
+        check_workflow_error(args.binary.resolve(), folder)
+        check_failed_inference_boundary(args.binary.resolve(), folder)
+        check_response_segments(args.binary.resolve(), folder)
         if args.sdk_python:
             check_first_recommendation(args.binary.resolve(), folder, args.sdk_python)
 

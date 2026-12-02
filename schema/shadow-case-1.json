@@ -21,7 +21,7 @@
       "oneOf": [
         {
           "type": "object", "additionalProperties": false, "required": ["kind"],
-          "properties": { "kind": { "enum": ["exact", "kind_and_label"] } }
+          "properties": { "kind": { "enum": ["exact", "kind_and_label", "tool_count"] } }
         },
         {
           "type": "object", "additionalProperties": false, "required": ["kind", "pointers"],
@@ -33,6 +33,13 @@
         {
           "type": "object", "additionalProperties": false, "required": ["kind", "pattern"],
           "properties": { "kind": { "const": "text_capture" }, "pattern": { "type": "string" } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "pattern"],
+          "properties": {
+            "kind": { "const": "text_presence" }, "pattern": { "type": "string", "minLength": 1 },
+            "first_words": { "type": "integer", "minimum": 1 }
+          }
         }
       ]
     },

@@ -3,6 +3,26 @@
 version = 4
 
 [[package]]
+name = "a2context"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "opentelemetry-proto",
+ "percent-encoding",
+ "prost",
+ "regex",
+ "rmcp",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tiny_http",
+ "tokio",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -586,26 +606,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
-]
-
-[[package]]
-name = "a2context"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "opentelemetry-proto",
- "percent-encoding",
- "prost",
- "regex",
- "rmcp",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "time",
- "tiny_http",
- "tokio",
 ]
 
 [[package]]

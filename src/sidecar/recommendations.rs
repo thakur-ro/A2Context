@@ -57,6 +57,57 @@ pub(super) fn conflict_action(test: &Value) -> Action {
 
 pub fn action(kind: &str, detail: &Value) -> Action {
     let (title, next, basis) = match kind {
+        "render_omission" => ("Check how the renderer handles this field","Inspect the measured field in the request builder. Repeat the check after moving its text to the provider’s documented input location.","Removing the field preserved the rendered prompt. The unchanged repeat matched and the control edit changed the prompt."),
+        "replay" if detail["follow_through"].is_object() => (
+            "Check whether the proposed call advances the task",
+            "Compare the proposed arguments with the user request and tool result. Try the edit on fresh requests before changing the workflow.",
+            "Both original replays returned text. Both edited replays proposed the same named tool. These trials did not execute the tool.",
+        ),
+        "replay" if detail["tool_record_order"].is_object() => (
+            "Check the quoted price against the tool result",
+            "Compare the quote with the eligible records. Check whether their order should affect this answer.",
+            "The same tool result in reverse order consistently produced a different price.",
+        ),
+        "replay" if detail["value_edit"]["appended_record"].is_object() => (
+            "Compare the added record with the subject of the answer",
+            "Check whose record supplied the matching value and whom the output names.",
+            "The new output value appeared in a record added during replay",
+        ),
+        "replay" if detail["value_edit"].is_object() => (
+            "Inspect the value that followed the source edit",
+            "Compare the source and output excerpts. Check that the value describes the intended subject.",
+            "The measured output field followed a single substitution in every tested replay",
+        ),
+        "replay" if detail["retrieval_expansion"].is_object() => (
+            "Review which retrieved rows reached the model",
+            "Compare the additional row with the question. Check the field and units before changing the selection of records.",
+            "Appending captured retrieval results changed the reply to a value from an added record in repeated trials.",
+        ),
+        "replay" if detail["passage_omission"].is_object() => (
+            "Check the reply with this passage withheld",
+            "Compare what each reply says about the question. Try withholding another passage to check whether the effect is specific to this source.",
+            "The edited request omits exactly one captured passage and preserves the rest of the message.",
+        ),
+        "replay" if detail["passage_order"].is_object() => (
+            "Compare the replies after the passages moved",
+            "Read both replies against the question. Check whether their conclusions differ.",
+            "The retrieved text and surrounding message are identical across layouts.",
+        ),
+        "replay" if detail["retrieval_order"].is_object() => (
+            "Check the answer against the retrieved records",
+            "Compare the original and reversed orders. Check which records support each number and whether the task depends on their order.",
+            "Reversing the same retrieved records consistently changed the numeric answer in the recorded trials.",
+        ),
+        "replay" if detail["catalog_order"].is_object() => (
+            "Check which tool fits the request",
+            "Read the request and both proposed calls. Try the same ordering on fresh requests before changing the catalog.",
+            "Moving two complete tool definitions changed the proposed function. Moving two other definitions preserved the original choice.",
+        ),
+        "replay" if detail["catalog_edit"].is_object() => (
+            "Check what the proposed tools would return",
+            "Compare the proposed arguments with the user’s request. Test any candidate on a read-only copy before changing the tool description.",
+            "The replay removed a sentence naming a function absent from the captured tool list.",
+        ),
         "replay" if detail["joint_pattern"] == "joint_only" => (
             "Retest both sources before removing either",
             "Each single edit preserved the original proposal. Editing both changed it. Repeat all four conditions with a different request and compare the complete answers or tool arguments.",
@@ -97,6 +148,151 @@ pub fn action(kind: &str, detail: &Value) -> Action {
             "Inspect the unconfirmed IDs for one alternative. Verify that the builder included those inputs and exported their named fragments, then repeat preflight.",
             "No configured alternative had all its required source fragments",
         ),
+        "answer_field" => (
+            "Compare the requested field with the value returned",
+            "Inspect the matching record and check which record the question refers to before changing the answer.",
+            "The reply exactly matches a different field in one supplied record.",
+        ),
+        "scoped_observation" if detail["reason"] == "false_unavailable" => (
+            "Test how the workflow sets availability",
+            "Compare the original request with a schema that returns a number or null and lets the application derive availability.",
+            "The request contained a matching non-null value and the completed reply returned null.",
+        ),
+        "scoped_observation" => (
+            "Check the requested observation against the reply",
+            "Replay with only the matching record and the same display policy. Compare the returned scope, unit, and value.",
+            "The structured reply disagrees with the exact matching record or display policy in the request.",
+        ),
+        "answer_check" if detail["reason"] == "scope_mismatch" => (
+            "Check how the reply carries the request scope",
+            "Compare one replay that copies the requested scope into the reply with the original response.",
+            "The application check used the requested scope, and the reply named a different scope.",
+        ),
+        "answer_check" => (
+            "Test using the computed value in the reply",
+            "Compare a reply that fills the checked field from the application result with the original response.",
+            "The completed reply disagreed with the application result included in the same request.",
+        ),
+        "newer_record" => (
+            "Check how the retriever selects recent records",
+            "Compare the two documents and check the retrieval filters and ordering for this question.",
+            "An earlier conversation received a newer dated measurement with matching recorded identifiers.",
+        ),
+        "retrieval_slot" => (
+            "Inspect the request with no passages",
+            "Compare the retrieval result and the request builder at the same location in an empty and a populated request.",
+            "Distinct questions with this empty section repeatedly produced the same reply.",
+        ),
+        "sqlite_column" if detail["spelling_alternative"].is_object() => (
+            "Try the column spelling from the captured schema",
+            "Compare the two queries. The revised spelling compiled against the table definitions the model received. Check the returned records before adopting the edit.",
+            "SQLite resolved the column in the edited query",
+        ),
+        "sqlite_column" if detail["runtime_error"].is_object() => (
+            "Compare the rejected query with the supplied schema",
+            "The tool returned the column error predicted from the captured schema. Check the named field in the proposed query.",
+            "The captured tool execution and the schema check named the same column.",
+        ),
+        "sqlite_column" => (
+            "Check the column in the proposed query",
+            "Compare the proposed SQL with the table definitions supplied to the model. Check the tool result to see what happened at execution.",
+            "SQLite could not resolve this column when preparing the query against the captured table definitions.",
+        ),
+        "missing_quantity" => (
+            "Compare the stated quantity with the returned records",
+            "Check the field, units and scope. If the reply used another source or converted a value, check that evidence too.",
+            "The stated minimum or maximum does not occur in the named integer field of the captured tool message.",
+        ),
+        "tool_dispatch_limit" => (
+            "Review what consumed the tool call budget",
+            "Compare the rejected operation with the earlier tool attempts and the application reply. Check whether the workflow can avoid repeating failed work or explain why it stopped.",
+            "The workflow reported a tool call limit. The final model request carried the rejected operation.",
+        ),
+        "argument_mapping" => (
+            "Check which code the lookup should use",
+            "Compare the place or category in the request with the tool's documented code. If it is the intended filter, test resolving the label in application code before dispatch.",
+            "The user named a label in the tool definition. The proposed integer differs from the code documented for that label.",
+        ),
+        "argument_example" => (
+            "Compare the example with the proposed value",
+            "Check where the value came from. Replay the request with only the example changed to measure whether the same tool argument still appears.",
+            "A proposed string matched an example for that parameter. The captured message text contained no matching string.",
+        ),
+        "empty_completion" if detail["continuation"]["outcome"] == "empty" => (
+            "Check why the follow-up also returned empty",
+            "Compare the two recorded requests. Check whether the application should handle another empty reply before sending a further request.",
+            "The next request kept the earlier messages and added an empty assistant turn. That call also returned no text or tool proposal.",
+        ),
+        "empty_completion" if detail["continuation"].is_object() => (
+            "Compare the empty reply with the next model call",
+            "Inspect the empty assistant turn in the next request and check what that call returned.",
+            "The next request kept the earlier messages and added an empty assistant turn.",
+        ),
+        "empty_completion" => (
+            "Check how the workflow handles an empty completion",
+            "Compare the affected call with a successful request to the same endpoint. Check whether the workflow retries an empty completion or returns an explicit error.",
+            "The recorded response ended with stop and contained no text or tool call",
+        ),
+        "inference_error" if detail["workflow_status"].is_object() => (
+            "Inspect the failed model request and workflow error",
+            "Open the failed call. Compare its request with a successful call to the same endpoint and use the enclosing error to locate the application logs.",
+            "The last recorded model call and its enclosing workflow both reported errors. No application reply was captured.",
+        ),
+        "inference_error" => (
+            "Check how the workflow handled this model error",
+            "Use the span ID to find the client or provider error. Check whether a retry returned a reply or the workflow surfaced the failure.",
+            "The model span reported an error. This span has no captured reply or tool proposal.",
+        ),
+        "workflow_error" => (
+            "Inspect the workflow error after the model response",
+            "Check application logs between the last recorded model response and the enclosing span’s end. Compare how the application handled this response with a successful run.",
+            "The enclosing workflow span reported an error after a recorded model response.",
+        ),
+        "output_limit" => (
+            "Check what the reply lost at the length limit",
+            "Compare the original request with one using a larger output budget. Check whether the extra output completes the requested answer or tool proposal.",
+            "The recorded finish reason was length for one or more response choices.",
+        ),
+        "prompt_truncation" if detail["finish_evidence"].is_array() => (
+            "Test the input window and output budget separately",
+            "Replay with room for the full prompt and keep the output budget fixed. Then change the output budget at the same input window. Compare the resulting answer or tool proposal and finish reason.",
+            "The runtime shortened the prompt on the same call that recorded a length stop in the response.",
+        ),
+        "prompt_truncation" => (
+            "Compare the prompt with the runtime context limit",
+            "Replay the same request with enough room for the full prompt. Confirm the processed token count and check whether the answer or tool proposal changes.",
+            "The runtime reported processing fewer prompt tokens than it rendered for the captured request.",
+        ),
+        "tool_choice" if detail.get("proposal_count").is_some() => (
+            "Check whether the endpoint honors the parallel-tool setting",
+            "Compare the captured setting with the endpoint's supported options before relying on one proposal per response.",
+            "The request disabled parallel tool calls and the completed response contained multiple distinct proposals.",
+        ),
+        "tool_choice" if detail.get("prior_tool_receipt").is_some() => (
+            "Test the output mode with the tool result in place",
+            "Replay the recorded request and keep the tool result in the messages. Compare another output mode the endpoint supports. Check the response format and value without dispatching any tools.",
+            "A recorded tool result reached this request. The reply missed the requested tool-choice constraint.",
+        ),
+        "tool_choice" => (
+            "Check how the endpoint handles tool choice",
+            "Compare the request setting with the completed assistant reply. Check support for that setting on the deployed endpoint before changing the tool descriptions.",
+            "The recorded request restricted tool use. The captured response finished normally with a different type of answer or choice of function.",
+        ),
+        "missing_tool_argument" if detail.get("linked_failure").is_some() => (
+            "Check validation for the missing tool argument",
+            "Compare the required field with the arguments the dispatcher sent. Use the execution error to check whether the tool rejected the missing field.",
+            "The proposal omitted a field required by the advertised schema. The linked execution received the same arguments and reported an error.",
+        ),
+        "missing_tool_argument" if detail.get("later_proposal").is_some() => (
+            "Compare the two tool calls",
+            "Open the later proposal to see where the required field appeared. Check the linked execution for its reported status when available.",
+            "A later proposal for the same tool supplied the field under the same schema.",
+        ),
+        "missing_tool_argument" if detail.get("definition_evidence").is_some() => (
+            "Check the proposed tool arguments",
+            "Compare the proposal with the framework's recorded tool definition. Check the dispatcher result to see how it handled the missing field.",
+            "The framework recorded a required field and a proposal that omitted it on the same model span.",
+        ),
         "missing_tool_argument" if detail["check"]["other_declarations"].as_array().is_some_and(|rows| !rows.is_empty()) => (
             "Compare the two tool definitions",
             "Check the dispatcher response. To test whether the other definition influenced this proposal, rename its field in an isolated replay and compare with unchanged repeats.",
@@ -107,10 +303,25 @@ pub fn action(kind: &str, detail: &Value) -> Action {
             "Compare the proposed fields with the advertised schema. Inspect the dispatcher response to see whether it rejected or repaired the proposal.",
             "An argument object omitted a field required by the tool definition in the same request.",
         ),
+        "shared_passage" => (
+            "Test the repeated passage",
+            "Inspect the wording in both requests. If it is a worked example or instruction, replay with that section removed and check whether the reply still answers the question.",
+            "Two different questions received the same passage outside their captured retrieval results. The later reply repeats its wording.",
+        ),
         "shared_identifier" => (
             "Verify the cited identifiers",
             "Check what each identifier refers to in the material retrieved for this question. To test its source, rename it in the shared text and compare replies with unchanged repeats.",
             "The reply references identifiers found only in input lines shared with an earlier conversation.",
+        ),
+        "repeated_tool_error" => (
+            "Review what the agent retried",
+            "Check whether the intervening messages supplied new information or the tool needed time to recover. Inspect the arguments before changing the retry policy.",
+            "The model received the same error text for two distinct invocations of the same tool with equal arguments.",
+        ),
+        "citation_passage" => (
+            "Check which passage supports this sentence",
+            "Read the sentence alongside the cited passage and the passage containing the matching words. Check which one supports the claim.",
+            "The reply shares a sequence of words with a different numbered passage in the same request.",
         ),
         "reference_link" => (
             "Verify the reference before displaying it",
@@ -122,6 +333,96 @@ pub fn action(kind: &str, detail: &Value) -> Action {
             "Compare the cited key with the labeled passages. Check whether the application displays or removes it, then test a citation example drawn from the current passages.",
             "The same key appeared in a citation-format example and a parenthetical in the model output, with no matching passage label in the captured messages.",
         ),
+        "tool_error" if detail["propagation"]["finish_reason"] == "length" => (
+            "Test the output limit in the failing step",
+            "Repeat the same request with a different output limit. Check both the returned value and whether the workflow finishes.",
+            "A model reply reached its length limit inside the step that recorded the workflow exception.",
+        ),
+        "tool_error" if detail["propagation"]["last_tool_response"].is_object() => (
+            "Check the tool response in the delegate’s last input",
+            "Read the returned value alongside the model reply. If it contains validation feedback, compare the proposed arguments with the tool’s declared input shape.",
+            "The framework recorded this tool response in the final model input before the nested step reported the workflow exception.",
+        ),
+        "tool_error" if detail["propagation"].is_object() => (
+            "Inspect the step that reported the workflow exception",
+            "Open the linked step and compare its inputs and returned value with a successful run.",
+            "The nested step, tool and workflow root recorded the same exception type and message.",
+        ),
+        "tool_error" if detail["contract_difference"]["missing_argument_error"].is_object() => (
+            "Check why the adapter requires this argument",
+            "Compare the two required lists. Test the same arguments against the tool directly in a sandbox before changing the adapter.",
+            "The schema sent to the model required a field absent from the tool’s own required list. The failed call reported that the field was missing.",
+        ),
+        "tool_error" if detail["contract_difference"].is_object() => (
+            "Check the failed call against both tool declarations",
+            "Read the tool result first. If it points to a listed input, test the model-facing required list in a sandbox and compare the proposed calls.",
+            "The model supplied fields listed as required in its request and absent from the tool’s own required list. The linked execution reported an error. The cause is still unknown.",
+        ),
+        "tool_error" if detail["undeclared_arguments"].is_object() => (
+            "Check the arguments sent to the failed tool",
+            "Compare the proposed fields with the advertised schema. Read the tool’s error before changing the schema or how the agent retries.",
+            "The captured schema forbade fields in the proposal. The matching tool call received those fields and reported an error.",
+        ),
+        "tool_argument_bound" if detail["linked_failure"].is_object() => (
+            "Check the value sent outside the tool’s declared limit",
+            "Compare the tool’s error with the advertised limit. Check whether validation before dispatch would catch this value.",
+            "The same out-of-range value appears in the proposal and the linked execution. The tool reported an error on that execution.",
+        ),
+        "tool_argument_bound" => (
+            "Check the proposed value against the tool’s limit",
+            "Check where the proposal is validated. If the request calls for a different value, surface the limit before retrying.",
+            "The proposed argument falls outside a numeric bound in the captured tool definition.",
+        ),
+        "tool_error" if detail["result_change"].is_object() => (
+            "Check the changed tool result before retrying",
+            "In a proposal-only replay, restore the original tool result and compare the proposed argument. The tool can stay disabled during the comparison.",
+            "A value changed between tool execution and the model request. The same changed value appeared in the arguments of a linked execution that reported an error.",
+        ),
+        "tool_error" if detail["child_errors"].is_array() => (
+            "Check how the tool handled the underlying error",
+            "Compare the failed operation, the returned tool text and the model reply. Check whether the workflow recovered or asked the user to act.",
+            "The tool returned evidence of a failed operation. The same result reached a later model call.",
+        ),
+        "tool_error" if detail["recovery"].is_object() => (
+            "Review the recorded fallback",
+            "Open the follow-up execution and the request that received its result. Review what the application returned before changing retry behavior.",
+            "The follow-up tool reported OK. Its result reached the model that produced the captured application reply.",
+        ),
+        "tool_error" if detail["following"]["exception"].is_object() => (
+            "Check how the model handled the tool exception",
+            "Open the model call and compare the exception message with the next reply or proposed tool call. Check whether the workflow recovered.",
+            "The exception message matches the tool message in the model request at the same invocation ID.",
+        ),
+        "tool_error" if detail["following"]["response"] == "text_reply" => (
+            "Review the reply after the tool error",
+            "Read the reply alongside the tool result. Check whether the user received a useful explanation or another action was needed.",
+            "The tool reported an error. A captured model request ended with its matching result and produced a text reply.",
+        ),
+        "tool_error" if detail["following"]["response"] == "tool_proposal" => (
+            "Check the proposal after the tool error",
+            "Inspect the proposed tool call and look for its execution before concluding the workflow recovered.",
+            "The tool reported an error. A captured model request ended with its matching result and produced a tool proposal.",
+        ),
+        "tool_error" if detail["returned_result"].is_object() => (
+            "Inspect the recorded tool result",
+            "Read the payload returned by the failed tool. Use the recorded invocation to check where the workflow handled it.",
+            "The tool reported an error and returned a captured result. Delivery to a later model call is unverified.",
+        ),
+        "tool_error" if detail["tool"].is_null() => (
+            "Check which tool reported the error",
+            "Use the execution span ID to find the tool in your application logs.",
+            "These executions reported an error. The capture omits the tool name, so the count can include different tools.",
+        ),
+        "tool_error" if detail["workflow_status"].is_object() => (
+            "Inspect the tool error and the workflow outcome",
+            "Check the tool execution and the enclosing workflow logs. Compare how this run and a successful run handled the tool result.",
+            "The tool execution reported an error, and the enclosing workflow also ended with an error status.",
+        ),
+        "tool_error" => (
+            "Inspect the failed tool execution",
+            "Check whether the workflow handled the error. Capture the invocation ID, returned payload and subsequent model request to follow the handoff.",
+            "The tool span reported an error. The model response to that result is unverified.",
+        ),
         "capability_claim" => (
             "Check what the discovery tool could have shown",
             "Compare the user's request with the quoted tool description. Check what the connected resource and its permissions allowed at that time.",
@@ -129,8 +430,8 @@ pub fn action(kind: &str, detail: &Value) -> Action {
         ),
         "tool_reference" => (
             "Inspect how the application builds the tool history",
-            "Compare the tool message at the recorded position with the preceding assistant invocations. Check where the application sets and preserves the invocation ID.",
-            "Recorded tool message without a unique earlier invocation ID in this request",
+            "Compare the tool result at the recorded position with the preceding invocations. Check where the application sets and preserves the invocation ID.",
+            "Recorded tool result without a unique earlier invocation ID in this request",
         ),
         "conflict" => (
             "Resolve the competing rules",
@@ -339,11 +640,13 @@ pub fn preview(
         organization_id: None,
         user_id: None,
         conversation_id: None,
+        span_conversations: Default::default(),
         calls: vec![call],
         spans: vec![],
     };
     let call = &run.calls[0];
-    let mut observations = findings::derive(&run, &[], &[]).map_err(|message| (400, message))?;
+    let mut observations =
+        findings::derive(&run, &[], &[], None).map_err(|message| (400, message))?;
     observations.retain(|item| {
         item.kind != "conflict"
             || scope.as_ref().is_none_or(|scope| {
@@ -513,6 +816,8 @@ pub fn probes(run: &Run, call: &Call, replays: &[replay::Replay], findings: &mut
             findings.push(findings::occurrence("candidate", key, call, json!({
                 "report_id": probe.report_id, "sources": [findings::source(item)], "alternatives": measurement.candidates,
                 "baseline": measurement.baseline_log_odds, "edited": effect.log_odds, "change": effect.change_log_odds,
+                "baseline_log_probs": measurement.baseline_log_probs, "edited_log_probs": effect.log_probs,
+                "pointer":effect.pointer, "text_range":effect.text_range,
                 "baseline_outside_pair":measurement.baseline_outside_pair_probability, "edited_outside_pair":effect.outside_pair_probability,
                 "model": measurement.model_id, "revision": measurement.model_revision, "runtime": measurement.runtime,
                 "prefix": measurement.assistant_prefix, "replacement": effect.replacement, "operation": effect.operation,
@@ -559,7 +864,7 @@ pub fn probes(run: &Run, call: &Call, replays: &[replay::Replay], findings: &mut
             let mut detail = json!({
                 "report_id": probe.report_id, "sources": [findings::source(item)], "outcome": measurement.expected,
                 "effect_pp": change, "response_pair": pair, "edited_request_sha256": arm.request_sha256,
-                "model": call.model, "runner": measurement.runner_id,
+                "model": call.model, "runner": measurement.runner_id, "match_rule": measurement.match_rule,
                 "measurement": {"baseline": measurement.baseline, "variant": effect.summary, "interval": effect.difference_95_interval_pp},
                 "replacement": effect.intervention.replacement, "operation": effect.intervention.operation,
             });

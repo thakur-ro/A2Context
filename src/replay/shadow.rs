@@ -147,6 +147,18 @@ pub fn execute(
     case: &Case,
     mut sample: impl FnMut(&Value) -> Option<Choice>,
 ) -> Result<Report, String> {
+    execute_rounds(input, case, |request, _| sample(request))
+}
+
+/// Provide the same round index to the baseline, each source edit and their joint condition.
+///
+/// # Errors
+/// Returns an error when the pending request, expected proposal or intervention is invalid.
+pub fn execute_rounds(
+    input: preflight::Request,
+    case: &Case,
+    mut sample: impl FnMut(&Value, usize) -> Option<Choice>,
+) -> Result<Report, String> {
     let PreparedCase {
         call,
         requests,
@@ -155,8 +167,8 @@ pub fn execute(
     } = prepare_case(input, case)?;
     let match_rule = case.match_rule.normalized();
     let matcher = Matcher::new(&match_rule, &case.expected)?;
-    let mut trials = sample_conditions(&requests, case.samples, |request| {
-        sample(request).filter(named)
+    let mut trials = sample_conditions(&requests, case.samples, |request, round| {
+        sample(request, round).filter(named)
     });
     let joint_trials = case
         .test_pair

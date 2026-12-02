@@ -20,6 +20,23 @@ fn excerpt(text: &str) -> String {
     result
 }
 
+// Keep the first difference visible even when both edits contain the full prompt.
+fn wording_excerpt(text: &str, other: &str) -> String {
+    if text == other || text.chars().nth(160).is_none() {
+        return excerpt(text);
+    }
+    let common = text
+        .chars()
+        .zip(other.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common < 128 {
+        return excerpt(text);
+    }
+    let start = text.char_indices().nth(common - 32).unwrap().0;
+    format!("…{}", excerpt(&text[start..]))
+}
+
 pub(super) fn consistent_answer(trials: &[replay::Trial]) -> Option<String> {
     match trials.first() {
         Some(first @ replay::Trial::Completed { choice })
@@ -98,15 +115,19 @@ impl<'a> Condition<'a> {
         .to_string()
     }
 
-    fn evidence(&self) -> Value {
+    fn evidence(&self, other: &Self) -> Value {
         let r = self.report;
         let edits: Vec<_> = self
             .variants
             .iter()
-            .map(|v| {
+            .zip(&other.variants)
+            .map(|(v, peer)| {
                 let mut evidence = arm(&v.summary, &v.trials);
                 evidence["id"] = json!(v.intervention.context_id);
-                evidence["replacement"] = json!(excerpt(&v.intervention.replacement));
+                evidence["replacement"] = json!(wording_excerpt(
+                    &v.intervention.replacement,
+                    &peer.intervention.replacement
+                ));
                 evidence
             })
             .collect();
@@ -170,8 +191,27 @@ pub(super) fn compare(run: &Run, reports: &[replay::Replay], findings: &mut Vec<
             .collect();
         let Some(sources) = sources else { continue };
         findings.push(findings::occurrence("replacement", json!(["replacement", design]), call,
-            json!({"sources":sources, "conditions":[left.evidence(),right.evidence()],
+            json!({"sources":sources, "conditions":[left.evidence(right),right.evidence(left)],
                 "wordings":total, "consistent_wordings":examples.len(), "outcome":r.recorded.label, "model":call.model, "runner":r.runner_id,
                 "decision_id":r.location.decision_id, "match_rule":r.match_rule})));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wording_excerpt;
+
+    #[test]
+    fn long_shared_prefix_does_not_hide_the_edit() {
+        let prefix = "é".repeat(240);
+        let first = format!("{prefix}same room");
+        let second = format!("{prefix}other room");
+        assert!(wording_excerpt(&first, &second).ends_with("same room"));
+        assert!(wording_excerpt(&second, &first).ends_with("other room"));
+        assert_eq!(
+            wording_excerpt(&prefix, &first),
+            format!("…{}", "é".repeat(32))
+        );
+        assert_eq!(wording_excerpt("", &prefix), "");
     }
 }

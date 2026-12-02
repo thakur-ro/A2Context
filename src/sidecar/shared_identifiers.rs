@@ -187,7 +187,7 @@ fn messages(body: &Value) -> Option<Vec<&str>> {
         .collect()
 }
 
-fn nanos(value: &str) -> Option<i64> {
+pub(super) fn nanos(value: &str) -> Option<i64> {
     OffsetDateTime::parse(value, &Rfc3339)
         .ok()?
         .unix_timestamp_nanos()
@@ -265,7 +265,7 @@ pub(super) fn update(
     affected.extend(successor(tx, id)?);
     tx.execute("DELETE FROM identifier_inputs WHERE trace=?", [id])?;
     tx.execute(
-        "DELETE FROM observations WHERE trace_id=? AND kind='shared_identifier'",
+        "DELETE FROM observations WHERE trace_id=? AND kind IN ('shared_identifier','shared_passage')",
         [id],
     )?;
     if let Some(s) = run.zip(workflow).and_then(|(r, w)| slot(r, meta, w)) {
@@ -273,6 +273,9 @@ pub(super) fn update(
             "INSERT INTO identifier_inputs VALUES(?,?,?,?,?)",
             params![id, s.scope, s.started, s.ended, s.index],
         )?;
+        if let Some(r) = run {
+            super::shared_passages::index(tx, r, &r.calls[s.index])?;
+        }
         affected.insert(id.to_owned());
         affected.extend(successor(tx, id)?);
     }
@@ -282,9 +285,9 @@ pub(super) fn update(
     Ok(())
 }
 
-fn compare(tx: &Transaction<'_>, trace: &str) -> Result<()> {
+pub(super) fn compare(tx: &Transaction<'_>, trace: &str) -> Result<()> {
     tx.execute(
-        "DELETE FROM observations WHERE trace_id=? AND kind='shared_identifier'",
+        "DELETE FROM observations WHERE trace_id=? AND kind IN ('shared_identifier','shared_passage')",
         [trace],
     )?;
     // Pick the immediate predecessor before inspecting either payload. Time ties, overlapping
@@ -315,6 +318,10 @@ fn compare(tx: &Transaction<'_>, trace: &str) -> Result<()> {
     let Some((texts, peer)) = messages(&raw).zip(messages(&prior)) else {
         return Ok(());
     };
+    let peer_ref = json!({"trace":row.get_ref(2)?.as_str()?,"thread":row.get_ref(3)?.as_str()?,"call":row.get_ref(6)?.as_str()?});
+    if let ([current], [earlier]) = (texts.as_slice(), peer.as_slice()) {
+        super::shared_passages::compare(tx, trace, &call, scope, &peer_ref, current, earlier)?;
+    }
     let found = matches(&texts, &peer, reply.outcome.as_str().unwrap_or_default());
     if found.is_empty() {
         return Ok(());
@@ -322,7 +329,7 @@ fn compare(tx: &Transaction<'_>, trace: &str) -> Result<()> {
     let messages: BTreeSet<_> = found.iter().map(|m| m.message).collect();
     let group = digest(json!(["shared-identifier-v1", scope, messages]).to_string());
     let detail = json!({"factor":group,"matches":found,"decision":reply.id,"sources":[],
-        "peer":{"trace":row.get_ref(2)?.as_str()?,"thread":row.get_ref(3)?.as_str()?,"call":row.get_ref(6)?.as_str()?}});
+        "peer":peer_ref});
     tx.execute(
         "INSERT INTO observations VALUES(?,-1,?,'shared_identifier',?,?,?)",
         params![

@@ -1,8 +1,116 @@
-//! Inspect a proposed call against the required fields in the tool definition sent to the model.
+//! Compare a proposed call with the tool definition supplied to the model.
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+mod mappings;
+pub use mappings::{check_numeric_mappings, MappingCheck, MappingDisagreement, MappingWitness};
+
+/// Whether direct schema properties can be interpreted without resolving alternatives or references.
+pub fn supported(schema: &Value) -> bool {
+    ["$ref", "allOf", "anyOf", "oneOf", "if", "then", "else"]
+        .iter()
+        .all(|k| schema.get(k).is_none())
+}
+
+/// Find top-level argument names disallowed by a closed, directly declared object.
+pub fn undeclared_fields<'a>(schema: &Value, args: &'a Value) -> Option<Vec<&'a str>> {
+    if schema["type"] != "object"
+        || schema["additionalProperties"] != false
+        || !supported(schema)
+        || ["patternProperties", "$dynamicRef", "$recursiveRef"]
+            .iter()
+            .any(|key| schema.get(key).is_some())
+    {
+        return None;
+    }
+    let declared = schema["properties"].as_object()?;
+    Some(
+        args.as_object()?
+            .keys()
+            .filter(|key| !declared.contains_key(*key))
+            .map(String::as_str)
+            .collect(),
+    )
+}
+
+#[derive(Serialize)]
+pub struct IntegerBoundViolation<'a> {
+    pub field: &'a str,
+    pub argument_pointer: String,
+    pub schema_pointer: String,
+    pub keyword: &'static str,
+    pub value: String,
+    pub limit: String,
+}
+
+/// Compare exact signed or unsigned JSON integers to direct numeric bounds.
+pub fn integer_bound_violation<'a>(
+    schema: &'a Value,
+    pointer: &str,
+    arguments: &Value,
+) -> Option<IntegerBoundViolation<'a>> {
+    fn direct(schema: &Value) -> bool {
+        supported(schema)
+            && schema.get("$dynamicRef").is_none()
+            && schema.get("$recursiveRef").is_none()
+    }
+    fn integer(value: &Value) -> Option<i128> {
+        value
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| value.as_u64().map(i128::from))
+    }
+    if schema["type"] != "object" || !direct(schema) {
+        return None;
+    }
+    let fields = schema["properties"].as_object()?;
+    let values = arguments.as_object()?;
+    for (name, property) in fields {
+        if name.len() > 128
+            || !matches!(property["type"].as_str(), Some("integer" | "number"))
+            || !direct(property)
+        {
+            continue;
+        }
+        let Some(value) = values.get(name).and_then(integer) else {
+            continue;
+        };
+        for (keyword, below, exclusive) in [
+            ("minimum", true, false),
+            ("maximum", false, false),
+            ("exclusiveMinimum", true, true),
+            ("exclusiveMaximum", false, true),
+        ] {
+            let Some(limit) = integer(&property[keyword]) else {
+                continue;
+            };
+            let outside = if below { value < limit } else { value > limit };
+            if outside || (exclusive && value == limit) {
+                let escaped = token(name);
+                return Some(IntegerBoundViolation {
+                    field: name,
+                    argument_pointer: format!("/{escaped}"),
+                    schema_pointer: format!("{pointer}/properties/{escaped}/{keyword}"),
+                    keyword,
+                    value: value.to_string(),
+                    limit: limit.to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Read parsed or provider-encoded proposal arguments.
+pub fn arguments(value: &Value) -> Option<Cow<'_, Value>> {
+    match value {
+        Value::String(raw) => serde_json::from_str(raw).ok().map(Cow::Owned),
+        Value::Object(_) => Some(Cow::Borrowed(value)),
+        _ => None,
+    }
+}
 
 struct Definition<'a> {
     schema: &'a Value,
@@ -11,6 +119,18 @@ struct Definition<'a> {
 
 /// Function names can repeat in a malformed catalog. Only a unique definition supplies evidence.
 pub struct Catalog<'a>(BTreeMap<&'a str, Option<Definition<'a>>>);
+
+pub(crate) fn declaration(tool: &Value) -> Option<(&Value, &'static str, &'static str)> {
+    if tool["type"] == "function" && tool["function"].is_object() {
+        Some((&tool["function"], "parameters", "/function"))
+    } else if tool["type"] == "function" {
+        Some((tool, "parameters", ""))
+    } else if tool.get("input_schema").is_some() {
+        Some((tool, "input_schema", ""))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct FieldDeclaration {
@@ -40,29 +160,34 @@ pub enum Assessment {
 impl<'a> Catalog<'a> {
     /// Accepts chat-completion functions, flat Responses functions and Anthropic tool definitions.
     pub fn from_request(body: &'a Value) -> Self {
+        Self::from_tools(
+            body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, tool)| (tool, format!("/tools/{i}"))),
+        )
+    }
+
+    /// Check a tool declaration recorded on its own. Pointers resolve within that declaration.
+    pub fn from_declaration(tool: &'a Value) -> Self {
+        Self::from_tools([(tool, String::new())])
+    }
+
+    fn from_tools(tools: impl IntoIterator<Item = (&'a Value, String)>) -> Self {
         let mut catalog = BTreeMap::new();
-        for (i, tool) in body["tools"].as_array().into_iter().flatten().enumerate() {
-            let (function, key, prefix) =
-                if tool["type"] == "function" && tool["function"].is_object() {
-                    (
-                        &tool["function"],
-                        "parameters",
-                        format!("/tools/{i}/function"),
-                    )
-                } else if tool["type"] == "function" {
-                    (tool, "parameters", format!("/tools/{i}"))
-                } else if tool.get("input_schema").is_some() {
-                    (tool, "input_schema", format!("/tools/{i}"))
-                } else {
-                    continue;
-                };
+        for (tool, root) in tools {
+            let Some((function, key, prefix)) = declaration(tool) else {
+                continue;
+            };
             if let Some(name) = function["name"].as_str() {
                 catalog
                     .entry(name)
                     .and_modify(|v| *v = None)
                     .or_insert(Some(Definition {
                         schema: &function[key],
-                        pointer: format!("{prefix}/{key}"),
+                        pointer: format!("{root}{prefix}/{key}"),
                     }));
             }
         }
@@ -82,16 +207,14 @@ impl<'a> Catalog<'a> {
                 reason: "No unique captured definition for this tool",
             };
         };
-        let args = match arguments {
-            Value::String(text) => match serde_json::from_str(text) {
-                Ok(v) => Cow::Owned(v),
-                Err(_) => {
-                    return Assessment::Unassessed {
-                        reason: "Arguments are not complete JSON",
-                    }
-                }
-            },
-            value => Cow::Borrowed(value),
+        let Some(args) = self::arguments(arguments) else {
+            return Assessment::Unassessed {
+                reason: if arguments.is_string() {
+                    "Arguments are not complete JSON"
+                } else {
+                    "Expected a captured argument object and schema object"
+                },
+            };
         };
         if !args.is_object() || !schema.is_object() {
             return Assessment::Unassessed {

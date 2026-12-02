@@ -141,7 +141,11 @@ function openInterventionPlanner({ run, call, decision, suggested, pending }) {
     : "Choose the request body captured for this call. Request provenance cannot be verified from this trace.";
   const updateMatchFields = () => {
     element("replay-match-fields").hidden = matchKind.value !== "outcome_fields";
-    element("replay-match-text").hidden = matchKind.value !== "text_capture";
+    const presence = matchKind.value === "text_presence";
+    element("replay-match-text").hidden = !presence && matchKind.value !== "text_capture";
+    element("replay-pattern-label").textContent = presence ? "Text pattern (regular expression)" : "Regular expression with one capture group";
+    element("replay-match-window").hidden = !presence;
+    element("replay-match-word-count").disabled = !presence;
   };
   matchKind.onchange = updateMatchFields;
   updateMatchFields();
@@ -330,13 +334,21 @@ function openInterventionPlanner({ run, call, decision, suggested, pending }) {
         return;
       }
       metadata.match_rule = { kind: "outcome_fields", pointers };
-    } else if (matchKind.value === "text_capture") {
+    } else if (["text_capture", "text_presence"].includes(matchKind.value)) {
       const pattern = element("replay-match-pattern").value;
       if (!pattern.trim()) {
-        status.textContent = "Enter a regular expression with one capture group.";
+        status.textContent = "Enter a regular expression.";
         return;
       }
-      metadata.match_rule = { kind: "text_capture", pattern };
+      metadata.match_rule = { kind: matchKind.value, pattern };
+      const limit = element("replay-match-word-count");
+      if (matchKind.value === "text_presence" && limit.value) {
+        if (!Number.isSafeInteger(limit.valueAsNumber) || limit.valueAsNumber < 1) {
+          status.textContent = "Enter a positive whole number of words.";
+          return;
+        }
+        metadata.match_rule.first_words = limit.valueAsNumber;
+      }
     } else if (matchKind.value === "kind_and_label") {
       metadata.match_rule = { kind: "kind_and_label" };
     }

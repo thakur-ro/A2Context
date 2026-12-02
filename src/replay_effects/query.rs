@@ -186,7 +186,9 @@ fn setup(
     let rule = match &comparison.match_rule {
         MatchRule::Exact => "exact",
         MatchRule::KindAndLabel => "kind_and_label",
+        MatchRule::ToolCount => "tool_count",
         MatchRule::OutcomeFields { .. } => "outcome_fields",
+        MatchRule::TextPresence { .. } => "text_presence",
         MatchRule::TextCapture { .. } => "text_capture",
     };
     let edits: Vec<_> = changes
